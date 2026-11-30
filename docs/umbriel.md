@@ -64,8 +64,9 @@ workspace titles.
   stable native name (e.g. `dyn-a`): changing the rule's name would create a new
   workspace rather than retitle the old one.
 - Delete works on app-owned workspaces only. As on Niri it asks the windows
-  to close first, and keeps the workspace when one stays open.
-  `auto_delete_empty` is not applied yet.
+  to close first, and keeps the workspace when one stays open. The daemon's
+  `auto_delete_empty` cleanup likewise leaves workspaces declared in your own
+  Umbriel config alone.
 - Programs use Umbriel's `spawn` action and its launch activation token. There
   is no Niri-style fallback that tracks and reorders their windows.
 - Umbriel's move action targets the currently focused window. The overlay

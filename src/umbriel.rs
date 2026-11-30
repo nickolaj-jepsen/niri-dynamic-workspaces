@@ -5,7 +5,7 @@
 //!
 //! The compositor is reached through the [`Transport`] trait: the real socket
 //! in a session, a scripted compositor in the tests.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
@@ -24,7 +24,10 @@ use crate::backend::{
     Backend, CleanupConfig, Create, OverlayEvent, PendingDelete, Switched, Window, Workspace,
     WorkspaceSelector,
 };
-use crate::config::{parse_dynamic_name, workspace_name, workspace_name_with_title};
+use crate::config::{
+    build_hook_env, parse_dynamic_name, workspace_name, workspace_name_with_title,
+};
+use crate::niri::{Debouncer, SpareRegistry, SPAWN_GRACE};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER: &str = "# niri-dynamic-workspaces: ";
@@ -114,6 +117,10 @@ pub struct Client {
     socket: PathBuf,
     include: Option<PathBuf>,
     ids: Mutex<Ids>,
+    /// Workspaces the daemon's cleanup leaves alone, by their handle.
+    spares: Mutex<SpareRegistry>,
+    /// Set when a spare ends early, so the cleanup loop runs again.
+    cleanup_poke: AtomicBool,
     timing: Timing,
 }
 
@@ -322,6 +329,8 @@ impl Client {
             socket,
             include,
             ids: Mutex::default(),
+            spares: Mutex::new(SpareRegistry::new()),
+            cleanup_poke: AtomicBool::new(false),
             timing,
         }
     }
@@ -349,6 +358,20 @@ impl Client {
 
     fn workspaces(&self) -> anyhow::Result<Vec<NativeWorkspace>> {
         self.request(&json!({"cmd":"workspaces"}))
+    }
+
+    /// The handle the overlay and the spares know workspace `ws` by.
+    fn handle(&self, ws: &NativeWorkspace) -> u64 {
+        self.ids.lock().unwrap().id(false, &ws.id)
+    }
+
+    /// Keep the daemon's cleanup from retiring `ws` for `duration`.
+    fn spare(&self, ws: &NativeWorkspace, duration: Duration) {
+        let handle = self.handle(ws);
+        self.spares
+            .lock()
+            .unwrap()
+            .spare(handle, Instant::now() + duration);
     }
 
     fn workspace_by_id(&self, id: u64) -> anyhow::Result<NativeWorkspace> {
@@ -444,6 +467,9 @@ impl Client {
     /// Clear what an earlier compositor run left in the include, before
     /// anything lists its leftover workspaces.
     pub fn start_session(&self) -> anyhow::Result<()> {
+        if self.include.is_none() {
+            return Ok(());
+        }
         let path = self.include()?;
         let Ok((Some(owner), _)) = parse_include(&read_include(path)?) else {
             return Ok(());
@@ -511,6 +537,9 @@ impl Client {
     /// Rewrite the include when a workspace has left its rule's output, so
     /// that no later reload pulls it back.
     fn sync_rules(&self) -> anyhow::Result<()> {
+        if self.include.is_none() {
+            return Ok(());
+        }
         let live = self.workspaces()?;
         let mut rules = self.rules()?;
         let before = rules.clone();
@@ -619,6 +648,8 @@ impl Client {
             }
             Ok(ws)
         })?;
+        // It is empty and may be unfocused until the caller fills it.
+        self.spare(&ws, self.timing.settle);
         Ok((ws, true))
     }
 
@@ -688,6 +719,109 @@ impl Client {
         )))
     }
 
+    /// The handle and key of each app-owned workspace that is empty,
+    /// unfocused, inactive and not spared.
+    fn removable(&self, prefix: &str) -> anyhow::Result<Vec<(u64, char)>> {
+        if self.include.is_none() {
+            return Ok(Vec::new());
+        }
+        let rules = self.rules()?;
+        if rules.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workspaces = self.workspaces()?;
+        let windows: Vec<NativeWindow> = self.request(&json!({"cmd":"windows"}))?;
+        let now = Instant::now();
+        Ok(workspaces
+            .iter()
+            .filter(|ws| ws.named && !ws.focused && !ws.active && rules.contains_key(&ws.name))
+            .filter(|ws| !windows.iter().any(|w| !w.pinned && w.workspace == ws.id))
+            .filter_map(|ws| {
+                let (key, _) = parse_dynamic_name(&ws.name, prefix)?;
+                let handle = self.handle(ws);
+                (!self.spares.lock().unwrap().is_spared(handle, now)).then_some((handle, key))
+            })
+            .collect())
+    }
+
+    /// Retire the removable workspaces and run the on-delete hooks for each.
+    fn cleanup_pass(&self, cleanup: &CleanupConfig, confirm_delay: Duration) -> anyhow::Result<()> {
+        // Two passes, as on Niri: only retire what still qualifies after a
+        // delay, so a workspace about to be focused or filled is left alone.
+        let candidates: HashSet<u64> = self
+            .removable(&cleanup.prefix)?
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(confirm_delay);
+        for (handle, key) in self.removable(&cleanup.prefix)? {
+            if !candidates.contains(&handle) {
+                continue;
+            }
+            match self.retire(&cleanup.prefix, key) {
+                Ok(Some(name)) => {
+                    let env = build_hook_env(&name, key, None, &HashMap::new());
+                    self.run_hooks(&cleanup.on_delete, &env);
+                }
+                Ok(None) => {}
+                // A window that opened meanwhile keeps this one; go on with the rest.
+                Err(e) => eprintln!("warning: {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_loop(
+        &self,
+        source: &mut dyn FnMut() -> Option<CleanupConfig>,
+    ) -> anyhow::Result<()> {
+        // The timeout lets a pending pass fire when no further event arrives.
+        let mut reader = self
+            .transport
+            .subscribe(&["workspaces", "windows"], Duration::from_millis(250))?;
+        let mut debouncer = Debouncer::new(Duration::from_millis(500), Duration::from_secs(2));
+        // Workspaces may have emptied before the daemon started.
+        debouncer.on_event(Instant::now());
+        // Bytes, so a line cut by the timeout is kept for the next read.
+        let mut line = Vec::new();
+        let mut reported = String::new();
+        loop {
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => bail!("event stream closed"),
+                Ok(_) => {
+                    line.clear();
+                    debouncer.on_event(Instant::now());
+                }
+                Err(e) if is_timeout(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if self.cleanup_poke.swap(false, Ordering::Relaxed) {
+                debouncer.on_event(Instant::now());
+            }
+            if debouncer.due(Instant::now()) {
+                debouncer.clear();
+                // A workspace moved with Umbriel's own binds leaves its rule behind.
+                let pass = self.sync_rules().and_then(|()| match source() {
+                    Some(cleanup) => self.cleanup_pass(&cleanup, Duration::from_millis(500)),
+                    None => Ok(()),
+                });
+                // Passes follow every event, so a standing problem is said once.
+                let problem = pass.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                if problem != reported && !problem.is_empty() {
+                    eprintln!("warning: failed to clean up empty workspaces: {problem}");
+                }
+                reported = problem;
+                // A spared workspace can be removable once its spare runs
+                // out, with no event to say so.
+                let next = self.spares.lock().unwrap().next_deadline(Instant::now());
+                debouncer.recheck_at(next);
+            }
+        }
+    }
+
     fn overlay_events(
         &self,
         alive: &AtomicBool,
@@ -708,12 +842,7 @@ impl Client {
                     line.clear();
                     on_event(OverlayEvent::Structural);
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
+                Err(e) if is_timeout(&e) => {
                     // An overlay-only rename from a separate CLI has no IPC event.
                     let current = self
                         .include
@@ -905,10 +1034,16 @@ impl Backend for Client {
     fn switch_workspace(&self, create: &Create<'_>) -> anyhow::Result<Switched> {
         // The native name carries no title; the include keeps it.
         let title = parse_dynamic_name(create.ws_name, create.prefix).and_then(|(_, title)| title);
-        let (_, created) =
+        let (ws, created) =
             self.create_or_find(create.prefix, create.ch, title, create.cwd, true)?;
         if created {
-            for command in create.commands.iter().filter(|c| !c.is_empty()) {
+            let mut commands = create.commands.iter().filter(|c| !c.is_empty()).peekable();
+            // It stays empty until a program maps a window, which the daemon's
+            // cleanup would take for abandoned once the user switches away.
+            if commands.peek().is_some() {
+                self.spare(&ws, SPAWN_GRACE);
+            }
+            for command in commands {
                 self.spawn(command)?;
             }
         }
@@ -945,8 +1080,10 @@ impl Backend for Client {
         for window in self.windows_on(&ws)? {
             self.act(&json!({"cmd":"action", "action":"window-close", "window":window.id}))?;
         }
+        // Past the wait: cleanup retiring it under finish_delete would run on_delete twice.
+        self.spare(&ws, self.timing.close + Duration::from_secs(1));
         Ok(PendingDelete {
-            id: self.ids.lock().unwrap().id(false, &ws.id),
+            id: self.handle(&ws),
             name: workspace_name_with_title(prefix, ch, rule.title.as_deref()),
         })
     }
@@ -973,7 +1110,12 @@ impl Backend for Client {
         Ok(self.retire(prefix, ch)?.is_some())
     }
 
-    fn set_overlay_origin(&self, _id: Option<u64>) {}
+    fn set_overlay_origin(&self, id: Option<u64>) {
+        if self.spares.lock().unwrap().set_overlay_origin(id) {
+            // Committing a preview sends no IPC, so no event would prompt a pass.
+            self.cleanup_poke.store(true, Ordering::Relaxed);
+        }
+    }
 
     fn run_overlay_event_stream(&self, alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent)) {
         while alive.load(Ordering::Relaxed) {
@@ -992,7 +1134,21 @@ impl Backend for Client {
         }
     }
 
-    fn run_cleanup(&self, _source: &mut dyn FnMut() -> Option<CleanupConfig>) {}
+    fn run_cleanup(&self, source: &mut dyn FnMut() -> Option<CleanupConfig>) {
+        loop {
+            if let Err(e) = self.cleanup_loop(source) {
+                eprintln!("warning: Umbriel cleanup failed: {e:#}, reconnecting in 5s\u{2026}");
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn find_named(
@@ -1702,6 +1858,81 @@ mod tests {
         );
         // So the caller runs no hooks a second time.
         assert!(!client.finish_delete("dyn-", 'a', &pending).unwrap());
+    }
+
+    fn clean_up(client: &Client) {
+        let cleanup = CleanupConfig {
+            prefix: "dyn-".into(),
+            on_delete: vec!["notify-send gone".into()],
+        };
+        client.cleanup_pass(&cleanup, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn cleanup_retires_empty_unfocused_app_owned_workspaces() {
+        let (client, fake, include) = session("cleanup");
+        for name in ["dyn-a Title", "dyn-b", "dyn-c"] {
+            switch(&client, name, &[]).unwrap();
+        }
+        fake.world().open_window("dyn-b");
+        // Declared in the user's own config, and shown on the other output.
+        fake.world().add(Some("dyn-s"), "OUT-1", false);
+        let shown = fake.world().add(Some("dyn-t"), "OUT-2", false);
+        fake.world().active.insert("OUT-2".into(), shown);
+        // Past the moment a new workspace is left alone to be filled.
+        thread::sleep(FAST.settle);
+
+        clean_up(&client);
+        let world = fake.world();
+        assert!(world.named("dyn-a").is_none(), "empty and unfocused");
+        assert!(world.named("dyn-b").is_some(), "has a window");
+        assert!(world.named("dyn-c").is_some(), "focused");
+        assert!(world.named("dyn-s").is_some(), "not app-owned");
+        assert_eq!(
+            rules_in(&include).keys().collect::<Vec<_>>(),
+            ["dyn-b", "dyn-c"]
+        );
+        // The hooks get the full name, title included.
+        assert_eq!(world.spawned.len(), 1);
+        assert!(
+            world.spawned[0].contains("'NDW_WORKSPACE_NAME=dyn-a Title'"),
+            "{}",
+            world.spawned[0]
+        );
+    }
+
+    #[test]
+    fn cleanup_leaves_an_active_workspace_on_another_output() {
+        let (client, fake, _) = session("cleanup-active");
+        switch(&client, "dyn-a", &[]).unwrap();
+        // Focus moves to the other output; dyn-a stays shown on its own.
+        fake.world().focused_output = "OUT-2".into();
+        thread::sleep(FAST.settle);
+        clean_up(&client);
+        assert!(fake.world().named("dyn-a").is_some());
+    }
+
+    #[test]
+    fn cleanup_spares_starting_programs_and_the_overlay_origin() {
+        let (client, fake, _) = session("cleanup-spared");
+        switch(&client, "dyn-a", &[argv("kitty")]).unwrap();
+        switch(&client, "dyn-b", &[]).unwrap();
+        let origin = client.workspace_id_by_name("dyn-b").unwrap();
+        client.set_overlay_origin(Some(origin));
+        // A hover preview moved focus to another workspace.
+        fake.world().focus("OUT-1:1");
+        thread::sleep(FAST.settle);
+
+        clean_up(&client);
+        assert!(fake.world().named("dyn-a").is_some(), "programs starting");
+        assert!(fake.world().named("dyn-b").is_some(), "overlay origin");
+
+        // Closing the overlay releases the origin and asks for another pass.
+        client.set_overlay_origin(None);
+        assert!(client.cleanup_poke.load(Ordering::Relaxed));
+        clean_up(&client);
+        assert!(fake.world().named("dyn-a").is_some());
+        assert!(fake.world().named("dyn-b").is_none());
     }
 
     #[test]

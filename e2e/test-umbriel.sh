@@ -34,7 +34,7 @@ include="$run/niri-dynamic-workspaces/umbriel.toml"
 
 cleanup() {
     local status=$?
-    for pid in "${overlay:-}" "${keyboard:-}" "${server:-}"; do
+    for pid in "${overlay:-}" "${daemon:-}" "${keyboard:-}" "${server:-}"; do
         [[ -z $pid ]] || kill "$pid" 2>/dev/null || true
     done
     wait || true
@@ -200,4 +200,13 @@ workspaces 'all(.[]; .name != "dyn-b") and any(.[]; .name == "BASE")'
 ndw switch b --template demo
 until_true windows 'any(.[]; .title == "ndw-umbriel-e2e")'
 test "$(ndw cwd b)" = "$run/project dir"
+
+# The daemon retires an empty workspace once focus leaves it (auto_delete_empty)
+# and keeps the populated one.
+ndw daemon > "$run/daemon.log" 2>&1 & daemon=$!
+"$app" -c /dev/null switch g
+workspaces 'any(.[]; .name == "dyn-g" and .focused)'
+ndw switch b
+until_true workspaces 'all(.[]; .name != "dyn-g")' >/dev/null
+workspaces 'any(.[]; .name == "dyn-b" and .window_count == 1)'
 echo "Umbriel prototype passed"

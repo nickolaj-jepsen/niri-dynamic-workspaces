@@ -835,14 +835,14 @@ pub const SPAWN_GRACE: Duration = Duration::from_secs(20);
 
 /// Workspaces the daemon's cleanup must leave alone: each until a deadline,
 /// and the open overlay's origin until it closes.
-struct SpareRegistry {
+pub(crate) struct SpareRegistry {
     until: BTreeMap<u64, Instant>,
     /// Apart from `until`, so closing the overlay never cuts a deadline short.
     overlay_origin: Option<u64>,
 }
 
 impl SpareRegistry {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             until: BTreeMap::new(),
             overlay_origin: None,
@@ -850,23 +850,23 @@ impl SpareRegistry {
     }
 
     /// Spare `id` until `until`, never shortening an earlier spare.
-    fn spare(&mut self, id: u64, until: Instant) {
+    pub(crate) fn spare(&mut self, id: u64, until: Instant) {
         let deadline = self.until.entry(id).or_insert(until);
         *deadline = (*deadline).max(until);
     }
 
     /// Replace the overlay's origin; returns whether another one stopped
     /// being spared.
-    fn set_overlay_origin(&mut self, id: Option<u64>) -> bool {
+    pub(crate) fn set_overlay_origin(&mut self, id: Option<u64>) -> bool {
         std::mem::replace(&mut self.overlay_origin, id).is_some_and(|old| Some(old) != id)
     }
 
-    fn is_spared(&self, id: u64, now: Instant) -> bool {
+    pub(crate) fn is_spared(&self, id: u64, now: Instant) -> bool {
         self.overlay_origin == Some(id) || self.until.get(&id).is_some_and(|&until| until > now)
     }
 
     /// Forget the spares that ran out and return the earliest one left.
-    fn next_deadline(&mut self, now: Instant) -> Option<Instant> {
+    pub(crate) fn next_deadline(&mut self, now: Instant) -> Option<Instant> {
         self.until.retain(|_, until| *until > now);
         self.until.values().min().copied()
     }
