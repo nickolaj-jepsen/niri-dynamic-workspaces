@@ -10,7 +10,7 @@ use anyhow::{bail, Context};
 use niri_ipc::socket::Socket;
 use niri_ipc::{Action, Event, Request, Response, Window, Workspace, WorkspaceReferenceArg};
 
-use crate::backend::{OverlayEvent, WorkspaceSelector};
+use crate::backend::{CleanupConfig, OverlayEvent, PendingDelete, WorkspaceSelector};
 
 /// Transport for niri IPC requests.
 ///
@@ -902,14 +902,6 @@ pub fn set_overlay_origin(id: Option<u64>) {
     }
 }
 
-/// What one cleanup pass needs from the config.
-#[derive(Debug)]
-pub struct CleanupConfig {
-    pub prefix: String,
-    /// Hooks run for each workspace the pass removes.
-    pub on_delete: Vec<String>,
-}
-
 /// Remove empty, unfocused dynamic workspaces, except spared ones, and run
 /// the on-delete hooks for each.
 ///
@@ -1244,14 +1236,6 @@ fn run_hooks_with(client: &mut impl NiriClient, commands: &[String], env: &[(Str
 /// `commands` is empty.
 pub fn run_hooks(commands: &[String], env: &[(String, String)]) {
     run_hooks_with(&mut SocketClient, commands, env);
-}
-
-/// A workspace whose windows were asked to close, for [`finish_delete`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct PendingDelete {
-    pub id: u64,
-    /// Full name at lookup, title included.
-    pub name: String,
 }
 
 /// How long [`finish_delete`] waits for the windows to close.

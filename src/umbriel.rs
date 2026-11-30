@@ -14,7 +14,10 @@ use anyhow::{bail, ensure, Context};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::backend::{OverlayEvent, Window, Workspace, WorkspaceSelector};
+use crate::backend::{
+    Backend, CleanupConfig, Create, OverlayEvent, PendingDelete, Switched, Window, Workspace,
+    WorkspaceSelector,
+};
 use crate::config::{parse_dynamic_name, workspace_name, workspace_name_with_title};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -613,6 +616,116 @@ impl Client {
         }
         Ok(())
     }
+}
+
+impl Backend for Client {
+    fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
+        Client::list_workspaces(self)
+    }
+
+    fn list_windows(&self) -> anyhow::Result<Vec<Window>> {
+        Client::list_windows(self)
+    }
+
+    fn same_workspace_name(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
+
+    fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64> {
+        Client::workspace_id_by_name(self, name)
+    }
+
+    fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()> {
+        Client::focus_workspace_by_id(self, id)
+    }
+
+    fn move_window_to_workspace_by_id(
+        &self,
+        id: u64,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<()> {
+        Client::move_window_to_workspace_by_id(self, id, window, follow)
+    }
+
+    fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
+        Client::dynamic_workspace_exists(self, prefix, ch)
+    }
+
+    fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
+        self.check_move_to_output(prefix, ch)
+    }
+
+    fn retitle_workspace(
+        &self,
+        prefix: &str,
+        target: WorkspaceSelector,
+        title: Option<&str>,
+    ) -> anyhow::Result<char> {
+        Client::retitle_workspace(self, prefix, target, title)
+    }
+
+    fn recorded_cwd(&self, prefix: &str, ch: char, _name: &str) -> anyhow::Result<Option<PathBuf>> {
+        self.cwd(prefix, ch)
+    }
+
+    fn switch_workspace(&self, create: &Create<'_>) -> anyhow::Result<Switched> {
+        let title = parse_dynamic_name(create.ws_name, create.prefix).and_then(|(_, title)| title);
+        let created = Client::switch_workspace(
+            self,
+            create.prefix,
+            create.ch,
+            title,
+            create.commands,
+            create.cwd,
+        )?;
+        Ok(Switched {
+            created,
+            background: None,
+        })
+    }
+
+    fn move_window(
+        &self,
+        prefix: &str,
+        ch: char,
+        _ws_name: &str,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<bool> {
+        Client::move_window(self, prefix, ch, window, follow)
+    }
+
+    fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
+        // Only empty workspaces can go, so there is nothing to wait for.
+        let name = self.retire_empty(prefix, ch)?;
+        Ok(PendingDelete { id: 0, name })
+    }
+
+    fn finish_delete(
+        &self,
+        _prefix: &str,
+        _ch: char,
+        _pending: &PendingDelete,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn set_overlay_origin(&self, _id: Option<u64>) {}
+
+    fn run_overlay_event_stream(&self, alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent)) {
+        Client::run_overlay_event_stream(self, alive, on_event);
+    }
+
+    fn run_hooks(&self, hooks: &[String], env: &[(String, String)]) {
+        if let Some(command) = crate::niri::hook_spawn_command(hooks, env) {
+            if let Err(e) = self.spawn(&command) {
+                eprintln!("warning: failed to launch hooks: {e:#}");
+            }
+        }
+    }
+
+    fn run_cleanup(&self, _source: &mut dyn FnMut() -> Option<CleanupConfig>) {}
 }
 
 fn find_named(

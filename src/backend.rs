@@ -1,9 +1,14 @@
-//! Compositor-neutral operations used by the overlay and CLI.
+//! The compositor seam: what the overlay and CLI need from a compositor, as
+//! the [`Backend`] trait, plus the models both implementations share.
+//!
+//! [`select`] picks the implementation once per process and [`current`]
+//! hands it out; Niri is the default, so nothing else names a compositor.
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, OnceLock};
+use std::time::Instant;
 
 use anyhow::{bail, Context};
 
@@ -35,36 +40,6 @@ pub enum Choice {
     Auto,
     Niri,
     Umbriel,
-}
-
-static UMBRIEL: OnceLock<umbriel::Client> = OnceLock::new();
-
-/// Resolve against the invoking environment, before GTK can forward commands.
-/// Only Umbriel needs a per-socket application ID; keep Niri's existing ID.
-pub fn select(choice: Choice, app_id: &mut String) -> anyhow::Result<()> {
-    if choice == Choice::Niri {
-        return Ok(());
-    }
-    let client = umbriel::Client::from_env();
-    if choice == Choice::Auto {
-        let umbriel = client.as_ref().is_some_and(umbriel::Client::is_running);
-        if !umbriel {
-            return Ok(()); // Keep Niri's diagnostics when its socket is missing.
-        }
-        if niri::list_workspaces().is_ok() {
-            bail!("both Niri and Umbriel IPC are reachable; select --compositor explicitly");
-        }
-    }
-    let client = client.context("set UMBRIEL_SOCKET or run inside an Umbriel session")?;
-    let mut hash = DefaultHasher::new();
-    client.socket().hash(&mut hash);
-    let _ = write!(app_id, ".Umbriel{:x}", hash.finish());
-    assert!(UMBRIEL.set(client).is_ok(), "compositor already selected");
-    Ok(())
-}
-
-pub fn umbriel() -> Option<&'static umbriel::Client> {
-    UMBRIEL.get()
 }
 
 #[derive(Clone, Debug)]
@@ -109,124 +84,151 @@ impl From<niri_ipc::Window> for Window {
     }
 }
 
-pub fn list_workspaces() -> anyhow::Result<Vec<Workspace>> {
-    umbriel().map_or_else(
-        || {
-            Ok(niri::list_workspaces()?
-                .into_iter()
-                .map(Workspace::from)
-                .collect())
-        },
-        umbriel::Client::list_workspaces,
-    )
+/// The dynamic workspace [`Backend::switch_workspace`] focuses or creates.
+#[derive(Clone, Copy, Debug)]
+pub struct Create<'a> {
+    pub prefix: &'a str,
+    pub ch: char,
+    /// Full name, title included.
+    pub ws_name: &'a str,
+    /// Argument vectors to spawn on a new workspace; empty ones are skipped.
+    pub commands: &'a [Vec<String>],
+    /// The local working directory to record for a new workspace.
+    pub cwd: Option<&'a str>,
 }
 
-pub fn list_windows() -> anyhow::Result<Vec<Window>> {
-    umbriel().map_or_else(
-        || {
-            Ok(niri::list_windows()?
-                .into_iter()
-                .map(Window::from)
-                .collect())
-        },
-        umbriel::Client::list_windows,
-    )
+/// The outcome of [`Backend::switch_workspace`].
+pub struct Switched {
+    /// Whether the workspace was created rather than merely focused.
+    pub created: bool,
+    /// Blocking work left over, to run off the main thread while the
+    /// application is held: Niri places the new programs' windows.
+    pub background: Option<Box<dyn FnOnce() + Send>>,
 }
 
-pub fn same_workspace_name(a: &str, b: &str) -> bool {
-    if umbriel().is_some() {
-        a == b
-    } else {
-        niri::same_workspace_name(a, b)
+/// A workspace whose windows were asked to close, for
+/// [`Backend::finish_delete`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingDelete {
+    pub id: u64,
+    /// Full name at lookup, title included.
+    pub name: String,
+}
+
+/// What one cleanup pass needs from the config.
+#[derive(Debug)]
+pub struct CleanupConfig {
+    pub prefix: String,
+    /// Hooks run for each workspace the pass removes.
+    pub on_delete: Vec<String>,
+}
+
+/// One compositor, as the overlay and CLI use it. Workspace and window ids
+/// are opaque handles: only the backend that issued one can interpret it.
+pub trait Backend: Sync {
+    fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>>;
+    fn list_windows(&self) -> anyhow::Result<Vec<Window>>;
+    /// Whether the compositor treats `a` and `b` as the same workspace name.
+    fn same_workspace_name(&self, a: &str, b: &str) -> bool;
+    fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64>;
+    fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()>;
+    /// Move `window` (`None`: the focused one) to workspace `id`.
+    fn move_window_to_workspace_by_id(
+        &self,
+        id: u64,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<()>;
+    fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool>;
+    /// Move the dynamic workspace for `ch` onto the focused output, unless
+    /// it is already there or does not exist.
+    fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()>;
+    /// Set or clear a dynamic workspace's title; returns its key.
+    fn retitle_workspace(
+        &self,
+        prefix: &str,
+        target: WorkspaceSelector,
+        title: Option<&str>,
+    ) -> anyhow::Result<char>;
+    /// The directory recorded for the dynamic workspace `name` with key `ch`.
+    fn recorded_cwd(&self, prefix: &str, ch: char, name: &str) -> anyhow::Result<Option<PathBuf>>;
+    /// Focus the workspace, creating it and spawning its programs when it
+    /// does not exist yet.
+    fn switch_workspace(&self, create: &Create<'_>) -> anyhow::Result<Switched>;
+    /// Move `window` (`None`: the focused one) to the dynamic workspace for
+    /// `ch`, creating it if needed; returns whether it was created.
+    fn move_window(
+        &self,
+        prefix: &str,
+        ch: char,
+        ws_name: &str,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<bool>;
+    /// Ask every window on the workspace for `ch` to close.
+    fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete>;
+    /// Wait for the pending workspace's windows to close, then remove it.
+    /// Returns whether it did: `false` when something else removed it first.
+    fn finish_delete(
+        &self,
+        prefix: &str,
+        ch: char,
+        pending: &PendingDelete,
+    ) -> anyhow::Result<bool>;
+    /// Keep cleanup from removing `id`, the workspace an open overlay
+    /// started from, until the next call; `None` once the overlay closes.
+    fn set_overlay_origin(&self, id: Option<u64>);
+    /// Forward overlay-relevant events to `on_event` while `alive` is true.
+    fn run_overlay_event_stream(&self, alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent));
+    /// Have the compositor run hook `hooks` in the background with `env` set.
+    fn run_hooks(&self, hooks: &[String], env: &[(String, String)]);
+    /// The daemon's cleanup of empty workspaces; `source` is consulted before
+    /// each pass and returns `None` while auto-delete is off. Runs for the
+    /// life of the process on a backend that implements it.
+    fn run_cleanup(&self, source: &mut dyn FnMut() -> Option<CleanupConfig>);
+}
+
+static UMBRIEL: OnceLock<umbriel::Client> = OnceLock::new();
+
+/// Resolve against the invoking environment, before GTK can forward commands.
+/// Only Umbriel needs a per-socket application ID; keep Niri's existing ID.
+pub fn select(choice: Choice, app_id: &mut String) -> anyhow::Result<()> {
+    if choice == Choice::Niri {
+        return Ok(());
     }
-}
-
-pub fn workspace_id_by_name(name: &str) -> anyhow::Result<u64> {
-    umbriel().map_or_else(
-        || niri::workspace_id_by_name(name),
-        |u| u.workspace_id_by_name(name),
-    )
-}
-
-pub fn focus_workspace_by_id(id: u64) -> anyhow::Result<()> {
-    umbriel().map_or_else(
-        || niri::focus_workspace_by_id(id),
-        |u| u.focus_workspace_by_id(id),
-    )
-}
-
-pub fn move_window_to_workspace_by_id(
-    id: u64,
-    window: Option<u64>,
-    follow: bool,
-) -> anyhow::Result<()> {
-    umbriel().map_or_else(
-        || niri::move_window_to_workspace_by_id(id, window, follow),
-        |u| u.move_window_to_workspace_by_id(id, window, follow),
-    )
-}
-
-pub fn dynamic_workspace_exists(prefix: &str, ch: char) -> anyhow::Result<bool> {
-    umbriel().map_or_else(
-        || niri::dynamic_workspace_exists(prefix, ch),
-        |u| u.dynamic_workspace_exists(prefix, ch),
-    )
-}
-
-pub fn move_workspace_to_focused_output(prefix: &str, ch: char) -> anyhow::Result<()> {
-    umbriel().map_or_else(
-        || niri::move_workspace_to_focused_output(prefix, ch),
-        |u| u.check_move_to_output(prefix, ch),
-    )
-}
-
-pub fn retitle_workspace(
-    prefix: &str,
-    target: WorkspaceSelector,
-    title: Option<&str>,
-) -> anyhow::Result<char> {
-    if let Some(client) = umbriel() {
-        return client.retitle_workspace(prefix, target, title);
+    let client = umbriel::Client::from_env();
+    if choice == Choice::Auto {
+        let umbriel = client.as_ref().is_some_and(umbriel::Client::is_running);
+        if !umbriel {
+            return Ok(()); // Keep Niri's diagnostics when its socket is missing.
+        }
+        if niri::list_workspaces().is_ok() {
+            bail!("both Niri and Umbriel IPC are reachable; select --compositor explicitly");
+        }
     }
-    // The recorded directory belongs to the workspace, not its title.
-    let before = retitled_name(prefix, target)?;
-    let ch = niri::retitle_workspace(prefix, target, title)?;
-    if let Some(old) = before {
-        let new = config::workspace_name_with_title(
-            prefix,
-            ch,
-            title.map(str::trim).filter(|t| !t.is_empty()),
-        );
-        state::retitle(ch, &old, &new);
-    }
-    Ok(ch)
+    let client = client.context("set UMBRIEL_SOCKET or run inside an Umbriel session")?;
+    let mut hash = DefaultHasher::new();
+    client.socket().hash(&mut hash);
+    let _ = write!(app_id, ".Umbriel{:x}", hash.finish());
+    assert!(UMBRIEL.set(client).is_ok(), "compositor already selected");
+    Ok(())
 }
 
-/// The current full name of the workspace `target`, before renaming it.
-fn retitled_name(prefix: &str, target: WorkspaceSelector) -> anyhow::Result<Option<String>> {
-    let workspaces = niri::list_workspaces()?;
-    Ok(match target {
-        WorkspaceSelector::Key(ch) => workspaces
-            .iter()
-            .find(|w| {
-                w.name
-                    .as_deref()
-                    .and_then(|n| config::parse_dynamic_name(n, prefix))
-                    .is_some_and(|(key, _)| key == ch)
-            })
-            .and_then(|w| w.name.clone()),
-        WorkspaceSelector::Focused => workspaces
-            .iter()
-            .find(|w| w.is_focused)
-            .and_then(|w| w.name.clone()),
-    })
+/// The selected compositor; Niri until [`select`] chooses another.
+pub fn current() -> &'static dyn Backend {
+    match UMBRIEL.get() {
+        Some(client) => client,
+        None => &Niri,
+    }
 }
 
 /// The local working directory recorded for a dynamic workspace: the one with
 /// key `ch`, or the focused one without it. `None` when it has none, and an
 /// error when there is no such workspace or it is not dynamic.
 pub fn workspace_cwd(prefix: &str, ch: Option<char>) -> anyhow::Result<Option<PathBuf>> {
-    let name = list_workspaces()?
+    let backend = current();
+    let name = backend
+        .list_workspaces()?
         .into_iter()
         .find(|ws| match ch {
             Some(ch) => ws.name.as_deref().is_some_and(|name| {
@@ -246,53 +248,140 @@ pub fn workspace_cwd(prefix: &str, ch: Option<char>) -> anyhow::Result<Option<Pa
     let Some((ch, _)) = config::parse_dynamic_name(&name, prefix) else {
         bail!("workspace '{name}' is not a dynamic workspace");
     };
-    if let Some(client) = umbriel() {
-        return client.cwd(prefix, ch);
-    }
-    Ok(state::lookup(ch, &name))
+    backend.recorded_cwd(prefix, ch, &name)
 }
 
-/// Record the local working directory of a workspace that was just created,
-/// clearing any earlier entry of the same name.
-pub fn remember_cwd(key: char, name: &str, cwd: Option<&str>) -> anyhow::Result<()> {
-    // The Umbriel backend keeps it in its include's rules, written on creation.
-    if umbriel().is_some() {
-        return Ok(());
-    }
-    state::remember(key, name, cwd)
-}
+/// Niri: the IPC lives in [`niri`], and [`state`] keeps what niri cannot.
+struct Niri;
 
-/// Forget the recorded directory of the workspace `name`, whose key is `key`,
-/// once it no longer exists.
-pub fn forget_cwd(key: char, name: &str) {
-    if umbriel().is_none() {
-        state::forget(key, name);
+impl Backend for Niri {
+    fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
+        Ok(niri::list_workspaces()?
+            .into_iter()
+            .map(Workspace::from)
+            .collect())
     }
-}
 
-pub fn set_overlay_origin(id: Option<u64>) {
-    if umbriel().is_none() {
-        niri::set_overlay_origin(id);
+    fn list_windows(&self) -> anyhow::Result<Vec<Window>> {
+        Ok(niri::list_windows()?
+            .into_iter()
+            .map(Window::from)
+            .collect())
     }
-}
 
-pub fn run_overlay_event_stream(alive: &AtomicBool, callback: impl FnMut(OverlayEvent)) {
-    if let Some(client) = umbriel() {
-        client.run_overlay_event_stream(alive, callback);
-    } else {
-        niri::run_overlay_event_stream(alive, callback);
+    fn same_workspace_name(&self, a: &str, b: &str) -> bool {
+        niri::same_workspace_name(a, b)
     }
-}
 
-pub fn run_hooks(hooks: &[String], env: &[(String, String)]) {
-    if let Some(client) = umbriel() {
-        if let Some(command) = niri::hook_spawn_command(hooks, env) {
-            if let Err(e) = client.spawn(&command) {
-                eprintln!("warning: failed to launch hooks: {e:#}");
+    fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64> {
+        niri::workspace_id_by_name(name)
+    }
+
+    fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()> {
+        niri::focus_workspace_by_id(id)
+    }
+
+    fn move_window_to_workspace_by_id(
+        &self,
+        id: u64,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<()> {
+        niri::move_window_to_workspace_by_id(id, window, follow)
+    }
+
+    fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
+        niri::dynamic_workspace_exists(prefix, ch)
+    }
+
+    fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
+        niri::move_workspace_to_focused_output(prefix, ch)
+    }
+
+    fn retitle_workspace(
+        &self,
+        prefix: &str,
+        target: WorkspaceSelector,
+        title: Option<&str>,
+    ) -> anyhow::Result<char> {
+        niri::retitle_workspace(prefix, target, title)
+    }
+
+    fn recorded_cwd(&self, _prefix: &str, ch: char, name: &str) -> anyhow::Result<Option<PathBuf>> {
+        Ok(state::lookup(ch, name))
+    }
+
+    fn switch_workspace(&self, create: &Create<'_>) -> anyhow::Result<Switched> {
+        let (created, placement) =
+            niri::switch_workspace(create.prefix, create.ch, create.ws_name, create.commands)?;
+        if let Some(id) = created {
+            // It stays empty until a program maps a window, which the daemon's
+            // cleanup would take for abandoned once the user switches away.
+            if create.commands.iter().any(|command| !command.is_empty()) {
+                niri::spare_workspace(id, Instant::now() + niri::SPAWN_GRACE);
+            }
+            if let Err(e) = state::remember(create.ch, create.ws_name, create.cwd) {
+                eprintln!("warning: {e:#}");
             }
         }
-    } else {
+        Ok(Switched {
+            created: created.is_some(),
+            background: placement.map(|programs| {
+                Box::new(move || niri::place_spawned_windows(&programs)) as Box<dyn FnOnce() + Send>
+            }),
+        })
+    }
+
+    fn move_window(
+        &self,
+        prefix: &str,
+        ch: char,
+        ws_name: &str,
+        window: Option<u64>,
+        follow: bool,
+    ) -> anyhow::Result<bool> {
+        let created = niri::move_window_to_workspace(prefix, ch, ws_name, window, follow)?;
+        if created {
+            // The moved window is the workspace's content: no template, so no directory.
+            if let Err(e) = state::remember(ch, ws_name, None) {
+                eprintln!("warning: {e:#}");
+            }
+        }
+        Ok(created)
+    }
+
+    fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
+        niri::begin_delete(prefix, ch)
+    }
+
+    fn finish_delete(
+        &self,
+        _prefix: &str,
+        ch: char,
+        pending: &PendingDelete,
+    ) -> anyhow::Result<bool> {
+        let deleted = niri::finish_delete(pending)?;
+        if deleted {
+            // Before the hooks, so a workspace recreated meanwhile starts clean.
+            state::forget(ch, &pending.name);
+        }
+        Ok(deleted)
+    }
+
+    fn set_overlay_origin(&self, id: Option<u64>) {
+        niri::set_overlay_origin(id);
+    }
+
+    fn run_overlay_event_stream(&self, alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent)) {
+        niri::run_overlay_event_stream(alive, on_event);
+    }
+
+    fn run_hooks(&self, hooks: &[String], env: &[(String, String)]) {
         niri::run_hooks(hooks, env);
+    }
+
+    fn run_cleanup(&self, source: &mut dyn FnMut() -> Option<CleanupConfig>) {
+        niri::run_event_cleanup(source);
     }
 }
 

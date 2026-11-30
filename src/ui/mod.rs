@@ -260,7 +260,7 @@ pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, mode: Mode
     let theme_warnings = theme::apply(&config.theme);
 
     // Single IPC fetch — derive focused output, monitor, and workspace id from it.
-    let workspaces = backend::list_workspaces();
+    let workspaces = backend::current().list_workspaces();
     let listed = workspaces.as_deref().unwrap_or_default();
     let focused_output = focused_output_from(listed);
     let focused_monitor = focused_output.as_deref().and_then(find_monitor_for_output);
@@ -336,7 +336,7 @@ fn follow_compositor(
         std::thread::Builder::new()
             .name("overlay-events".into())
             .spawn(move || {
-                backend::run_overlay_event_stream(&alive, |event| {
+                backend::current().run_overlay_event_stream(&alive, &mut |event| {
                     let _ = event_tx.send_blocking(event);
                 });
             })
@@ -366,7 +366,7 @@ fn follow_compositor(
             };
 
             // A failed listing keeps the current cards and output.
-            let Ok(fresh_workspaces) = backend::list_workspaces() else {
+            let Ok(fresh_workspaces) = backend::current().list_workspaces() else {
                 continue;
             };
             let current = focused_output_from(&fresh_workspaces);
@@ -378,7 +378,7 @@ fn follow_compositor(
                 // Previews stay on the overlay's output, so no preview moved focus here.
                 let origin = focused_workspace_id_from(&fresh_workspaces);
                 session.preview.rebase(origin);
-                backend::set_overlay_origin(origin);
+                backend::current().set_overlay_origin(origin);
                 // The grid now shows that output, so Move Window acts on its window.
                 session
                     .origin_window
@@ -419,7 +419,7 @@ fn follow_compositor(
 /// Undo a hover preview, if one moved focus.
 fn end_preview(session: &OverlaySession) {
     if let Some(id) = session.preview.take_restore() {
-        if let Err(e) = backend::focus_workspace_by_id(id) {
+        if let Err(e) = backend::current().focus_workspace_by_id(id) {
             eprintln!("warning: failed to restore workspace {id}: {e:#}");
         }
     }
@@ -428,14 +428,14 @@ fn end_preview(session: &OverlaySession) {
 /// Spare the origin from cleanup while the window is open, and undo the
 /// hover preview when it closes without a selection.
 fn connect_session_close(window: &ApplicationWindow, session: &Rc<OverlaySession>) {
-    backend::set_overlay_origin(session.preview.origin.get());
+    backend::current().set_overlay_origin(session.preview.origin.get());
     let session = session.clone();
     window.connect_close_request(move |_| {
         if !session.selection_made.get() {
             end_preview(&session);
         }
         // Here rather than on drop: a leaked session would keep the spare.
-        backend::set_overlay_origin(None);
+        backend::current().set_overlay_origin(None);
         Propagation::Proceed
     });
 }
@@ -687,9 +687,9 @@ fn fetch_grid(
 ) -> anyhow::Result<GridModel> {
     let workspaces = match workspaces {
         Some(workspaces) => workspaces,
-        None => backend::list_workspaces()?,
+        None => backend::current().list_workspaces()?,
     };
-    let windows = backend::list_windows()?;
+    let windows = backend::current().list_windows()?;
     Ok(GridModel::new(&workspaces, &windows, config))
 }
 
@@ -833,7 +833,7 @@ fn focus_selected(ctx: &ActionContext, id: u64) -> anyhow::Result<()> {
     if ctx.session.preview.is_previewed(id) {
         return Ok(());
     }
-    backend::focus_workspace_by_id(id)
+    backend::current().focus_workspace_by_id(id)
 }
 
 /// The window Move Window moves: the captured one, so later focus changes do not redirect it.
@@ -873,7 +873,7 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
             }
             (Mode::Normal, Some(id)) => focus_selected(ctx, id),
             (Mode::MoveWindow, Some(id)) => window_to_move(ctx).and_then(|window| {
-                backend::move_window_to_workspace_by_id(id, Some(window), follow)
+                backend::current().move_window_to_workspace_by_id(id, Some(window), follow)
             }),
         };
         if let Err(e) = result {
@@ -903,8 +903,8 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
             let is_uncreated = info.is_none_or(|i| i.is_uncreated);
             // A new workspace is created on the focused output anyway.
             if variant == KeyVariant::Alt && !is_uncreated {
-                if let Err(e) =
-                    backend::move_workspace_to_focused_output(&config.workspace_prefix, ch)
+                if let Err(e) = backend::current()
+                    .move_workspace_to_focused_output(&config.workspace_prefix, ch)
                 {
                     show_error(ctx, &format!("Failed: {e:#}"));
                     return;
@@ -924,10 +924,6 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
         }
         Mode::Delete => {
             let window_count = info.map_or(0, |i| i.window_count);
-            if window_count != 0 && backend::umbriel().is_some() {
-                show_error(ctx, "Umbriel can only delete empty workspaces");
-                return;
-            }
             let armed = ctx.session.delete_armed.get();
             if needs_confirmation(config.confirm_delete, ch, window_count, armed) {
                 ctx.session.delete_armed.set(Some(ch));

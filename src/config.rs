@@ -5,7 +5,7 @@ use gdk4::{Key, ModifierType};
 use indexmap::IndexMap;
 use serde::Deserialize;
 
-use crate::niri::CleanupConfig;
+use crate::backend::CleanupConfig;
 
 // --- Serde structs (TOML representation) ---
 // No #[serde(flatten)]: serde_ignored can't see unknown keys through it.

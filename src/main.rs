@@ -257,7 +257,7 @@ fn run_rename(
             return 1;
         }
     }
-    match backend::retitle_workspace(&cfg.workspace_prefix, target, title) {
+    match backend::current().retitle_workspace(&cfg.workspace_prefix, target, title) {
         Ok(ch) => {
             let titled = title.is_some_and(|t| !t.trim().is_empty());
             if let Some(name) = cfg.workspace_names.get(&ch).filter(|_| titled) {
@@ -326,12 +326,20 @@ fn handle_direct_action(
         }
         // Resolved first: niri ignores an action on a missing workspace.
         return match mode {
-            ui::Mode::Normal => {
-                backend::workspace_id_by_name(target).and_then(backend::focus_workspace_by_id)
+            ui::Mode::Normal => backend::current()
+                .workspace_id_by_name(target)
+                .and_then(|id| backend::current().focus_workspace_by_id(id)),
+            ui::Mode::MoveWindow => {
+                backend::current()
+                    .workspace_id_by_name(target)
+                    .and_then(|id| {
+                        backend::current().move_window_to_workspace_by_id(
+                            id,
+                            None,
+                            !options.no_follow,
+                        )
+                    })
             }
-            ui::Mode::MoveWindow => backend::workspace_id_by_name(target).and_then(|id| {
-                backend::move_window_to_workspace_by_id(id, None, !options.no_follow)
-            }),
             ui::Mode::Delete => anyhow::bail!(
                 "key '{ch}' is pinned to static workspace '{target}', which cannot be deleted"
             ),
@@ -342,12 +350,14 @@ fn handle_direct_action(
     match mode {
         ui::Mode::Normal => {
             if options.here {
-                backend::move_workspace_to_focused_output(&cfg.workspace_prefix, ch)?;
+                backend::current().move_workspace_to_focused_output(&cfg.workspace_prefix, ch)?;
             }
             // An existing workspace needs no template variables; checked only
             // then, so a plain switch keeps its IPC sequence.
             let from_template = create.is_set() || cfg.template_for(ch).is_some();
-            if from_template && backend::dynamic_workspace_exists(&cfg.workspace_prefix, ch)? {
+            if from_template
+                && backend::current().dynamic_workspace_exists(&cfg.workspace_prefix, ch)?
+            {
                 if create.is_set() {
                     report(
                         cmdline,
@@ -497,13 +507,11 @@ fn main() -> glib::ExitCode {
                 // Always spawn: the source re-reads the config on change, so
                 // auto_delete_empty and on_delete change without a daemon
                 // restart.
-                if backend::umbriel().is_none() {
-                    let cleanup_source = config::cleanup_source(cli.config.as_deref());
-                    std::thread::Builder::new()
-                        .name("cleanup".into())
-                        .spawn(move || niri::run_event_cleanup(cleanup_source))
-                        .ok();
-                }
+                let mut cleanup_source = config::cleanup_source(cli.config.as_deref());
+                std::thread::Builder::new()
+                    .name("cleanup".into())
+                    .spawn(move || backend::current().run_cleanup(&mut cleanup_source))
+                    .ok();
                 *hold_guard.borrow_mut() = Some(app.hold());
                 return 0;
             }

@@ -1,17 +1,16 @@
 //! Workspace action choreography shared by the CLI and the overlay UI:
-//! compositor IPC call → on-create/on-delete hooks. Niri window placement and delete
-//! completion run in the background while the application is held.
+//! compositor call → on-create/on-delete hooks. A backend's leftover work
+//! (Niri's window placement) and delete completion run in the background while
+//! the application is held.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use anyhow::Context as _;
 use gtk4::gio;
 use gtk4::prelude::*;
 
-use crate::backend;
+use crate::backend::{self, Create};
 use crate::config::{self, ResolvedConfig, Select, Template, VariableType};
-use crate::niri;
 
 /// Template context passed to on-create hooks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,14 +128,12 @@ fn find_template<'a>(config: &'a ResolvedConfig, name: &str) -> anyhow::Result<&
 ///
 /// `programs` are command strings; `{{name}}` placeholders are filled from
 /// `hook_info.variables`. A malformed command fails before anything is created.
-/// A new workspace with programs is spared from cleanup for
-/// [`niri::SPAWN_GRACE`].
 ///
-/// `cwd` is the new workspace's local directory, which `cwd` prints back
-/// (see [`state`]); an existing workspace keeps the one it was created with.
+/// `cwd` is the new workspace's local directory, which `cwd` prints back; an
+/// existing workspace keeps the one it was created with.
 ///
-/// Placing the programs' windows runs on a background thread; see
-/// [`spawn_placement`].
+/// Work the backend leaves over runs on a background thread; see
+/// [`run_held`].
 pub fn switch_workspace(
     app: &gtk4::Application,
     config: &ResolvedConfig,
@@ -153,28 +150,17 @@ pub fn switch_workspace(
                 .with_context(|| format!("failed to parse command '{program}'"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if let Some(client) = backend::umbriel() {
-        let title = config::parse_dynamic_name(ws_name, &config.workspace_prefix)
-            .and_then(|(_, title)| title);
-        if client.switch_workspace(&config.workspace_prefix, ch, title, &commands, cwd)? {
-            run_create_hooks(config, ch, ws_name, hook_info);
-        }
-        return Ok(());
+    let switched = backend::current().switch_workspace(&Create {
+        prefix: &config.workspace_prefix,
+        ch,
+        ws_name,
+        commands: &commands,
+        cwd,
+    })?;
+    if let Some(job) = switched.background {
+        run_held(app, job);
     }
-    let (created, placement) =
-        niri::switch_workspace(&config.workspace_prefix, ch, ws_name, &commands)?;
-    if let Some(programs) = placement {
-        spawn_placement(app, programs);
-    }
-    if let Some(id) = created {
-        // It stays empty until a program maps a window, which the daemon's
-        // cleanup would take for abandoned once the user switches away.
-        if commands.iter().any(|command| !command.is_empty()) {
-            niri::spare_workspace(id, Instant::now() + niri::SPAWN_GRACE);
-        }
-        if let Err(e) = backend::remember_cwd(ch, ws_name, cwd) {
-            eprintln!("warning: {e:#}");
-        }
+    if switched.created {
         run_create_hooks(config, ch, ws_name, hook_info);
     }
     Ok(())
@@ -189,7 +175,7 @@ fn run_create_hooks(config: &ResolvedConfig, ch: char, ws_name: &str, hook_info:
         hook_info.template_name.as_deref(),
         &hook_info.variables,
     );
-    backend::run_hooks(&hooks, &env);
+    backend::current().run_hooks(&hooks, &env);
 }
 
 /// Delete the workspace for `ch`: ask its windows to close, then, on a
@@ -207,25 +193,18 @@ pub fn delete_workspace(
     ch: char,
     on_done: impl FnOnce(anyhow::Result<()>) + 'static,
 ) -> anyhow::Result<()> {
-    if let Some(client) = backend::umbriel() {
-        let name = client.retire_empty(&config.workspace_prefix, ch)?;
-        let env = config::build_hook_env(&name, ch, None, &HashMap::new());
-        backend::run_hooks(&config.hooks.on_delete, &env);
-        on_done(Ok(()));
-        return Ok(());
-    }
-    let pending = niri::begin_delete(&config.workspace_prefix, ch)?;
+    let backend = backend::current();
+    let prefix = config.workspace_prefix.clone();
+    let pending = backend.begin_delete(&prefix, ch)?;
     let on_delete = config.hooks.on_delete.clone();
     let finish = move || {
-        if niri::finish_delete(&pending)? {
-            // Before the hooks, so a workspace recreated meanwhile starts clean.
-            backend::forget_cwd(ch, &pending.name);
+        if backend.finish_delete(&prefix, ch, &pending)? {
             let env = config::build_hook_env(&pending.name, ch, None, &HashMap::new());
-            niri::run_hooks(&on_delete, &env);
+            backend.run_hooks(&on_delete, &env);
         }
         Ok(())
     };
-    // Held like spawn_placement: a CLI caller waits for the outcome.
+    // Held like run_held: a CLI caller waits for the outcome.
     let guard = app.hold();
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(finish)
@@ -250,32 +229,25 @@ pub fn move_window(
     window_id: Option<u64>,
     follow: bool,
 ) -> anyhow::Result<()> {
-    let created = if let Some(client) = backend::umbriel() {
-        client.move_window(&config.workspace_prefix, ch, window_id, follow)?
-    } else {
-        niri::move_window_to_workspace(&config.workspace_prefix, ch, ws_name, window_id, follow)?
-    };
+    let created =
+        backend::current().move_window(&config.workspace_prefix, ch, ws_name, window_id, follow)?;
     if created {
-        // The moved window is the workspace's content: no template, so no directory.
-        if let Err(e) = backend::remember_cwd(ch, ws_name, None) {
-            eprintln!("warning: {e:#}");
-        }
         run_create_hooks(config, ch, ws_name, &HookInfo::default());
     }
     Ok(())
 }
 
-/// Place the programs' windows on a blocking thread, holding the application
-/// alive until every program has a window or the watch ends.
+/// Run `job` on a blocking thread, holding the application alive until it
+/// returns.
 ///
 /// The hold guard prevents two failure modes: without it, a non-daemon
-/// process exits when the overlay closes (killing the placement mid-poll),
-/// and running the placement inline would block the daemon's main loop for
-/// the duration of the window polling.
-fn spawn_placement(app: &gtk4::Application, programs: niri::SpawnedPrograms) {
+/// process exits when the overlay closes (killing the job mid-poll), and
+/// running it inline would block the daemon's main loop for as long as it
+/// polls.
+fn run_held(app: &gtk4::Application, job: Box<dyn FnOnce() + Send>) {
     let guard = app.hold();
     glib::spawn_future_local(async move {
-        let _ = gio::spawn_blocking(move || niri::place_spawned_windows(&programs)).await;
+        let _ = gio::spawn_blocking(job).await;
         drop(guard);
     });
 }

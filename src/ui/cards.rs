@@ -167,7 +167,7 @@ fn build_dyn_workspace_infos(
         let live = workspaces.iter().find(|ws| {
             ws.name
                 .as_deref()
-                .is_some_and(|n| backend::same_workspace_name(n, target))
+                .is_some_and(|n| backend::current().same_workspace_name(n, target))
         });
         let is_focused = live.is_some_and(|ws| Some(ws.id) == focused_ws_id);
         infos.push(DynWorkspaceInfo {
@@ -219,7 +219,7 @@ fn build_static_workspace_infos(
                 !config
                     .static_workspaces
                     .values()
-                    .any(|t| backend::same_workspace_name(t, n))
+                    .any(|t| backend::current().same_workspace_name(t, n))
             })
         })
         // Never hide the focused or urgent workspace, even when empty.
@@ -395,7 +395,7 @@ fn attach_hover_preview(widget: &GtkBox, ws_id: u64, session: &Rc<OverlaySession
     motion.connect_enter(move |_, _, _| {
         if hover_session.hover_armed.get()
             && hover_session.preview.should_focus(ws_id)
-            && backend::focus_workspace_by_id(ws_id).is_ok()
+            && backend::current().focus_workspace_by_id(ws_id).is_ok()
         {
             hover_session.preview.focused(ws_id);
         }
@@ -560,7 +560,7 @@ fn build_static_card(
             let result = match click_ctx.mode {
                 Mode::Normal => focus_selected(&click_ctx, id),
                 Mode::MoveWindow => window_to_move(&click_ctx).and_then(|window| {
-                    backend::move_window_to_workspace_by_id(id, Some(window), follow)
+                    backend::current().move_window_to_workspace_by_id(id, Some(window), follow)
                 }),
                 Mode::Delete => return,
             };
