@@ -50,9 +50,9 @@ For example, in Umbriel's `[keybinds]`:
 ## Working directories
 
 Templates work here too, `cwd` included: the path is kept in this app's include
-next to the title, and `cwd` reads it back as on Niri. A session that starts
-with a fresh include starts without directories, just as it starts without
-workspace titles.
+next to the title, and `cwd` reads it back as on Niri, from any shell in the
+session. A restarted Umbriel starts without directories, just as it starts
+without workspace titles.
 
 ## Prototype limits
 
@@ -72,4 +72,5 @@ workspace titles.
 - Umbriel's move action targets the currently focused window. The overlay
   rejects the move if that window no longer matches its captured window.
 
-The prototype was tested on Umbriel 0.1.0 (`a909081`).
+The prototype was tested on Umbriel 0.1.0 (`6a7ee95`), the revision the
+`umbriel` dev shell builds for `just e2e-umbriel`.
