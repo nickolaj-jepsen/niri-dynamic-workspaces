@@ -34,11 +34,14 @@ const HEADER: &str = "# niri-dynamic-workspaces: ";
 struct Timing {
     /// For a config reload or an action to show its effect.
     settle: Duration,
+    /// For the windows of a workspace being deleted to close.
+    close: Duration,
     poll: Duration,
 }
 
 const TIMING: Timing = Timing {
     settle: Duration::from_secs(2),
+    close: Duration::from_secs(5),
     poll: Duration::from_millis(50),
 };
 
@@ -146,7 +149,6 @@ struct NativeWorkspace {
     active: bool,
     urgent: bool,
     focused_window: String,
-    window_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -637,20 +639,35 @@ impl Client {
             .filter(|cwd| cwd.is_absolute() && cwd.is_dir()))
     }
 
-    /// Drop the rule of the empty workspace for `ch` and wait for Umbriel to
-    /// remove it. Returns its full name, title included.
-    fn retire_empty(&self, prefix: &str, ch: char) -> anyhow::Result<String> {
+    /// The windows that live on `ws`; a pinned one shows there without
+    /// belonging to it.
+    fn windows_on(&self, ws: &NativeWorkspace) -> anyhow::Result<Vec<NativeWindow>> {
+        let windows: Vec<NativeWindow> = self.request(&json!({"cmd":"windows"}))?;
+        Ok(windows
+            .into_iter()
+            .filter(|w| !w.pinned && w.workspace == ws.id)
+            .collect())
+    }
+
+    /// Drop the rule of the workspace for `ch`, which must be empty, and wait
+    /// for Umbriel to remove it. Returns its full name, title included, or
+    /// `None` when it has no rule (any more).
+    ///
+    /// Umbriel keeps a workspace that loses its rule while it has windows, as
+    /// an unnamed one, so emptiness is checked under the include's lock.
+    fn retire(&self, prefix: &str, ch: char) -> anyhow::Result<Option<String>> {
         let include = self.open()?;
         let name = workspace_name(prefix, ch);
         let mut rules = include.rules.clone();
-        let entry = rules.remove(&name).context("workspace is not app-owned")?;
+        let Some(entry) = rules.remove(&name) else {
+            return Ok(None);
+        };
         let workspaces = self.workspaces()?;
         reconcile(&mut rules, &workspaces);
-        let ws = find_named(&workspaces, &name)?.context("workspace not found")?;
-        ensure!(
-            ws.window_count == 0,
-            "Umbriel can only delete empty workspaces"
-        );
+        if let Some(ws) = find_named(&workspaces, &name)? {
+            let open = self.windows_on(&ws)?.len();
+            ensure!(open == 0, "'{name}' has {open} window(s); it stays");
+        }
         self.apply(&include, &rules, || {
             self.wait_for(|| {
                 Ok(find_named(&self.workspaces()?, &name)?
@@ -664,11 +681,11 @@ impl Client {
                 anyhow::anyhow!("Umbriel did not retire '{name}': {reason}")
             })
         })?;
-        Ok(workspace_name_with_title(
+        Ok(Some(workspace_name_with_title(
             prefix,
             ch,
             entry.title.as_deref(),
-        ))
+        )))
     }
 
     fn overlay_events(
@@ -918,18 +935,42 @@ impl Backend for Client {
     }
 
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
-        // Only empty workspaces can go, so there is nothing to wait for.
-        let name = self.retire_empty(prefix, ch)?;
-        Ok(PendingDelete { id: 0, name })
+        let name = workspace_name(prefix, ch);
+        let ws = find_named(&self.workspaces()?, &name)?
+            .with_context(|| format!("workspace '{name}' not found"))?;
+        let rules = self.rules()?;
+        let rule = rules.get(&name).with_context(|| {
+            format!("workspace '{name}' is not app-owned; remove it from your Umbriel config")
+        })?;
+        for window in self.windows_on(&ws)? {
+            self.act(&json!({"cmd":"action", "action":"window-close", "window":window.id}))?;
+        }
+        Ok(PendingDelete {
+            id: self.ids.lock().unwrap().id(false, &ws.id),
+            name: workspace_name_with_title(prefix, ch, rule.title.as_deref()),
+        })
     }
 
     fn finish_delete(
         &self,
-        _prefix: &str,
-        _ch: char,
-        _pending: &PendingDelete,
+        prefix: &str,
+        ch: char,
+        pending: &PendingDelete,
     ) -> anyhow::Result<bool> {
-        Ok(true)
+        let name = workspace_name(prefix, ch);
+        let deadline = Instant::now() + self.timing.close;
+        // Every window counts, so a save prompt opened meanwhile also keeps it.
+        while let Some(ws) = find_named(&self.workspaces()?, &name)? {
+            let open = self.windows_on(&ws)?.len();
+            if open == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!("{open} window(s) did not close; '{}' stays", pending.name);
+            }
+            thread::sleep(self.timing.poll);
+        }
+        Ok(self.retire(prefix, ch)?.is_some())
     }
 
     fn set_overlay_origin(&self, _id: Option<u64>) {}
@@ -975,6 +1016,7 @@ mod tests {
 
     const FAST: Timing = Timing {
         settle: Duration::from_millis(60),
+        close: Duration::from_millis(60),
         poll: Duration::from_millis(2),
     };
 
@@ -1007,6 +1049,8 @@ mod tests {
         rules: Vec<(String, String)>,
         next: u32,
         spawned: Vec<String>,
+        /// Windows that ignore a request to close.
+        stubborn: BTreeSet<String>,
         /// Which run of the compositor this is.
         session: String,
     }
@@ -1025,6 +1069,7 @@ mod tests {
                 rules: Vec::new(),
                 next: 0,
                 spawned: Vec::new(),
+                stubborn: BTreeSet::new(),
                 session: "run-1".into(),
             };
             for output in world.outputs.clone() {
@@ -1252,6 +1297,17 @@ mod tests {
                     ws.windows.push(window);
                     if action == "window-move-to-workspace" {
                         self.focus(&target);
+                    }
+                }
+                "window-close" => {
+                    let window = request["window"].as_str().unwrap();
+                    let ws = self
+                        .workspaces
+                        .iter_mut()
+                        .find(|w| w.windows.iter().any(|id| id == window))
+                        .with_context(|| format!("Umbriel: unknown window: {window}"))?;
+                    if !self.stubborn.contains(window) {
+                        ws.windows.retain(|id| id != window);
                     }
                 }
                 "workspace-move-to-output" => {
@@ -1494,7 +1550,8 @@ mod tests {
             .unwrap();
         let contents = fs::read_to_string(&include).unwrap();
         assert!(!contents.contains("stray"), "{contents}");
-        client.begin_delete("dyn-", 'b').unwrap();
+        let pending = client.begin_delete("dyn-", 'b').unwrap();
+        assert!(client.finish_delete("dyn-", 'b', &pending).unwrap());
         assert!(fake.world().named("dyn-b").is_none());
     }
 
@@ -1599,22 +1656,62 @@ mod tests {
     }
 
     #[test]
-    fn only_an_empty_workspace_is_retired() {
-        let (client, fake, include) = session("retire");
+    fn deleting_closes_the_windows_then_retires_the_workspace() {
+        let (client, fake, include) = session("delete");
         switch(&client, "dyn-a Project", &[]).unwrap();
+        switch(&client, "dyn-b", &[]).unwrap();
         fake.world().open_window("dyn-a");
-        assert!(client.begin_delete("dyn-", 'a').is_err());
-        assert!(fake.world().named("dyn-a").is_some());
+        fake.world().open_window("dyn-a");
+        let kept = fake.world().open_window("dyn-b");
 
-        fake.world()
-            .workspaces
-            .iter_mut()
-            .for_each(|w| w.windows.clear());
         let pending = client.begin_delete("dyn-", 'a').unwrap();
         assert_eq!(pending.name, "dyn-a Project");
-        assert!(fake.world().named("dyn-a").is_none());
-        let rules = rules_in(&include);
-        assert!(rules.is_empty());
+        assert!(fake.world().named("dyn-a").unwrap().windows.is_empty());
+        assert!(client.finish_delete("dyn-", 'a', &pending).unwrap());
+        let world = fake.world();
+        assert!(world.named("dyn-a").is_none());
+        assert_eq!(world.named("dyn-b").unwrap().windows, [kept]);
+        assert_eq!(rules_in(&include).keys().collect::<Vec<_>>(), ["dyn-b"]);
+    }
+
+    #[test]
+    fn a_window_that_stays_open_keeps_the_workspace() {
+        let (client, fake, include) = session("delete-refused");
+        switch(&client, "dyn-a Project", &[]).unwrap();
+        let window = fake.world().open_window("dyn-a");
+        fake.world().stubborn.insert(window);
+
+        let pending = client.begin_delete("dyn-", 'a').unwrap();
+        let error = client.finish_delete("dyn-", 'a', &pending).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "1 window(s) did not close; 'dyn-a Project' stays"
+        );
+        assert!(fake.world().named("dyn-a").is_some());
+        assert!(rules_in(&include).contains_key("dyn-a"));
+    }
+
+    #[test]
+    fn a_delete_someone_else_finished_reports_nothing_removed() {
+        let (client, _, _) = session("delete-raced");
+        switch(&client, "dyn-a", &[]).unwrap();
+        let pending = client.begin_delete("dyn-", 'a').unwrap();
+        assert_eq!(
+            client.retire("dyn-", 'a').unwrap().as_deref(),
+            Some("dyn-a")
+        );
+        // So the caller runs no hooks a second time.
+        assert!(!client.finish_delete("dyn-", 'a', &pending).unwrap());
+    }
+
+    #[test]
+    fn only_app_owned_workspaces_are_deleted() {
+        let (client, fake, _) = session("delete-static");
+        fake.world().add(Some("dyn-s"), "OUT-1", false);
+        let error = client.begin_delete("dyn-", 's').unwrap_err();
+        assert!(format!("{error:#}").contains("not app-owned"), "{error:#}");
+        let error = client.begin_delete("dyn-", 'q').unwrap_err();
+        assert!(format!("{error:#}").contains("not found"), "{error:#}");
     }
 
     #[test]

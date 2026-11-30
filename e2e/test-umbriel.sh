@@ -114,7 +114,6 @@ until_true windows --arg id "$id" 'any(.[]; .title == "ndw-umbriel-e2e" and .wor
 ndw --compositor umbriel rename a 'Renamed project'
 workspaces --arg id "$id" 'any(.[]; .id == $id and .name == "dyn-a" and .focused)'
 windows --arg id "$id" 'any(.[]; .title == "ndw-umbriel-e2e" and .workspace == $id)'
-if ndw delete a; then echo "Deleting a populated Umbriel workspace must fail" >&2; exit 1; fi
 
 # Move the original window to a freshly created workspace without following,
 # then retire the vacated one.
@@ -185,15 +184,19 @@ grep -q 'does not include the file' "$run/not-watched.err"
 workspaces 'all(.[]; .name != "dyn-z")'
 windows '[.[] | select(.title == "ndw-umbriel-e2e")] | length == 1'
 
+# Deleting a populated workspace closes its window first.
+ndw delete d
+workspaces 'all(.[]; .name != "dyn-d")'
+windows 'all(.[]; .title != "ndw-umbriel-e2e")'
+
 # A restarted compositor loads the include its last run left. The app's first
 # call clears those rules, so the keys create workspaces again, programs included.
 kill "$keyboard"; wait "$keyboard" || true; keyboard=
 kill "$server"; wait "$server"; server=
 start
-# dyn-d's rule names the destroyed NDW-TEST, so only dyn-b comes back.
 workspaces 'any(.[]; .name == "dyn-b")'
 if ndw cwd b >/dev/null 2>&1; then echo "A leftover workspace must have no cwd" >&2; exit 1; fi
-workspaces 'all(.[]; .name != "dyn-b" and .name != "dyn-d") and any(.[]; .name == "BASE")'
+workspaces 'all(.[]; .name != "dyn-b") and any(.[]; .name == "BASE")'
 ndw switch b --template demo
 until_true windows 'any(.[]; .title == "ndw-umbriel-e2e")'
 test "$(ndw cwd b)" = "$run/project dir"
