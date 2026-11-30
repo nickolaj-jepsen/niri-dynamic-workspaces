@@ -90,3 +90,27 @@ jobs:
         with:
           name: e2e-failures
           path: e2e/out/
+
+  # The Umbriel backend is experimental: this job reports, but never gates a release.
+  e2e-umbriel:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cmd-format: nix develop -c {0}
+
+      - name: build
+        run: nix develop --command cargo build
+
+      # The umbriel shell builds the Umbriel revision that flake.lock pins.
+      - name: e2e
+        run: nix develop .#umbriel --command ./e2e/test-umbriel.sh

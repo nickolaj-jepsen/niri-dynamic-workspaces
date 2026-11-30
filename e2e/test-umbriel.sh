@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=$(realpath "${NDW_BIN:-target/debug/niri-dynamic-workspaces}")
-for tool in umbriel foot jq wtype dbus-run-session; do command -v "$tool" >/dev/null; done
+for tool in umbriel foot jq wtype dbus-run-session dbus-send; do command -v "$tool" >/dev/null; done
 [[ -x $app ]]
 
 if [[ ${1:-} != --private-bus ]]; then
@@ -75,7 +75,7 @@ mkdir -p "$run/project dir"
 start() {
     env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
         DBUS_SYSTEM_BUS_ADDRESS="unix:path=$run/no-system-bus" \
-        WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=2 \
+        WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER=pixman \
         umbriel -c "$run/umbriel.toml" > "$run/compositor.log" 2>&1 & server=$!
     until_true test -S "$UMBRIEL_SOCKET"
 }
@@ -93,6 +93,11 @@ process_exited() { ! kill -0 "$1" 2>/dev/null; }
 ndw() { "$app" -c "$run/ndw.toml" "$@"; }
 workspaces() { umbriel workspaces --json | jq -e "$@"; }
 windows() { umbriel windows --json | jq -e "$@"; }
+# The app's bus name carries a per-socket Umbriel suffix.
+daemon_serving() {
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.ListNames | grep -q '\.Umbriel'
+}
 layer_focused() {
     umbriel layers --json | jq -e 'any(.[]; .namespace == "niri-dynamic-workspaces" and .focused)' >/dev/null
 }
@@ -204,6 +209,8 @@ test "$(ndw cwd b)" = "$run/project dir"
 # The daemon retires an empty workspace once focus leaves it (auto_delete_empty)
 # and keeps the populated one.
 ndw daemon > "$run/daemon.log" 2>&1 & daemon=$!
+# A call racing its start could take the bus name and exit, leaving no daemon.
+until_true daemon_serving
 "$app" -c /dev/null switch g
 workspaces 'any(.[]; .name == "dyn-g" and .focused)'
 ndw switch b

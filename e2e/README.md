@@ -22,10 +22,15 @@ the `debug: overlay window freed` lines only debug builds log.
 
 ## Umbriel smoke test
 
-With `umbriel` installed, run `nix develop --command ./e2e/test-umbriel.sh`
-against a debug build. This starts a separate headless Umbriel with its own
-runtime directory and D-Bus session. It checks the dynamic include lifecycle,
-template launch, move, rename, and keyboard input in the layer-shell overlay.
+`just e2e-umbriel` runs `./e2e/test-umbriel.sh` against a debug build, in the
+`umbriel` dev shell (`nix develop .#umbriel`), which adds the Umbriel revision
+that `flake.lock` pins; the first run builds it. With another `umbriel` on your
+`PATH`, the default shell runs the script against that one.
+
+The script starts a separate headless Umbriel with its own runtime directory
+and D-Bus session. It checks the include's lifecycle across a compositor
+restart, template launch, move, rename, `--here`, deleting a populated
+workspace, the daemon's cleanup, and keyboard input in the layer-shell overlay.
 
 ## Verbs
 

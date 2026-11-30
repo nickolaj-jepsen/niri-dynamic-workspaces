@@ -1,6 +1,14 @@
-{ self, ... }:
+{ self, inputs, ... }:
 {
   perSystem = { pkgs, system, ... }: {
+    # The default shell plus Umbriel, kept apart so that only the Umbriel
+    # smoke test builds a second compositor.
+    devShells.umbriel = pkgs.mkShell {
+      inputsFrom = [ self.devShells.${system}.default ];
+      nativeBuildInputs = [ inputs.umbriel.packages.${system}.default ];
+      inherit (self.devShells.${system}.default) NDW_E2E_EGL_VENDOR;
+    };
+
     devShells.default = pkgs.mkShell {
       inputsFrom = [
         self.packages.${system}.default
