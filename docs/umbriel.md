@@ -57,8 +57,9 @@ workspace titles.
 ## Prototype limits
 
 - One dynamic key identifies one workspace across all outputs. It is created on
-  the current output and is switched to in place. Pulling it to another output
-  with `--here` or the Alt variant is not supported yet.
+  the current output and is switched to in place; `--here` or the Alt variant
+  pulls it to the current output first. A workspace follows its output when
+  that is unplugged and returns with it.
 - Rename and template titles appear in this app's overlay only. Umbriel shows the
   stable native name (e.g. `dyn-a`): changing the rule's name would create a new
   workspace rather than retitle the old one.

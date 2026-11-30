@@ -133,6 +133,13 @@ other_output=$(workspaces -r --arg home "$home_output" '[.[] | .output | select(
 umbriel msg workspace-switch 1 --output "$other_output"
 ndw switch b
 workspaces --arg home "$home_output" 'any(.[]; .name == "dyn-b" and .focused and .output == $home)'
+# --here pulls it over instead, window included, and it stays when the include next changes.
+umbriel msg workspace-switch 1 --output "$other_output"
+ndw switch b --here
+workspaces --arg other "$other_output" 'any(.[]; .name == "dyn-b" and .focused and .output == $other and .window_count == 1)'
+ndw switch h
+ndw delete h
+workspaces --arg other "$other_output" 'any(.[]; .name == "dyn-b" and .output == $other and .window_count == 1)'
 
 # Keep keyboard capability advertised while GTK binds the seat.
 wtype -k F24 -s 60000 & keyboard=$!

@@ -162,7 +162,7 @@ struct Rule {
     output: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Managed {
     output: String,
     title: Option<String>,
@@ -506,6 +506,26 @@ impl Client {
         })
     }
 
+    /// Rewrite the include when a workspace has left its rule's output, so
+    /// that no later reload pulls it back.
+    fn sync_rules(&self) -> anyhow::Result<()> {
+        let live = self.workspaces()?;
+        let mut rules = self.rules()?;
+        let before = rules.clone();
+        reconcile(&mut rules, &live);
+        if rules == before {
+            return Ok(());
+        }
+        let include = self.open()?;
+        let mut rules = include.rules.clone();
+        reconcile(&mut rules, &live);
+        if rules != include.rules {
+            replace(include.path, &render(&include.session, &rules)?)?;
+            self.action("config-reload")?;
+        }
+        Ok(())
+    }
+
     /// Write `rules` to the opened include and reload; when `confirm` does
     /// not see their effect, put the previous content back.
     fn apply<T>(
@@ -793,17 +813,33 @@ impl Backend for Client {
     }
 
     fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
+        let name = workspace_name(prefix, ch);
         let workspaces = self.workspaces()?;
-        if let (Some(ws), Some(current)) = (
-            find_named(&workspaces, &workspace_name(prefix, ch))?,
+        let (Some(ws), Some(current)) = (
+            find_named(&workspaces, &name)?,
             workspaces.iter().find(|w| w.focused),
-        ) {
-            ensure!(
-                ws.output == current.output,
-                "moving workspaces between outputs is not supported on Umbriel yet"
-            );
+        ) else {
+            return Ok(());
+        };
+        let target = &current.output;
+        if ws.output == *target {
+            return Ok(());
         }
-        Ok(())
+        self.act(&json!({
+            "cmd": "action",
+            "action": "workspace-move-to-output",
+            "destination": target,
+            "workspace": name,
+            "output": ws.output,
+        }))?;
+        self.wait_for(|| {
+            Ok(find_named(&self.workspaces()?, &name)?
+                .filter(|w| w.output == *target)
+                .map(drop))
+        })
+        .with_context(|| format!("Umbriel did not move '{name}' to '{target}'"))?;
+        // Its rule still names the old output.
+        self.sync_rules()
     }
 
     fn retitle_workspace(
@@ -1218,6 +1254,15 @@ mod tests {
                         self.focus(&target);
                     }
                 }
+                "workspace-move-to-output" => {
+                    let destination = request["destination"].as_str().unwrap();
+                    ensure!(
+                        self.outputs.iter().any(|o| o == destination),
+                        "Umbriel: unknown output: {destination}"
+                    );
+                    let name = request["workspace"].as_str().unwrap().to_owned();
+                    self.move_to_output(&name, destination);
+                }
                 "spawn" => self
                     .spawned
                     .push(request["command"].as_str().unwrap().to_owned()),
@@ -1504,6 +1549,40 @@ mod tests {
         assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
         let rules = rules_in(&include);
         assert_eq!(rules["dyn-a"].output, "OUT-2");
+    }
+
+    #[test]
+    fn a_workspace_is_pulled_to_the_focused_output_for_good() {
+        let (client, fake, include) = session("here");
+        switch(&client, "dyn-a", &[]).unwrap();
+        // Already there, or not there at all: nothing to do.
+        client
+            .move_workspace_to_focused_output("dyn-", 'a')
+            .unwrap();
+        client
+            .move_workspace_to_focused_output("dyn-", 'q')
+            .unwrap();
+        assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-1");
+
+        fake.world().focus("OUT-2:2");
+        client
+            .move_workspace_to_focused_output("dyn-", 'a')
+            .unwrap();
+        assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
+        assert_eq!(rules_in(&include)["dyn-a"].output, "OUT-2");
+        // It moved without taking focus; switching to it is the caller's step.
+        assert_ne!(fake.world().focused().name, "dyn-a");
+    }
+
+    #[test]
+    fn a_workspace_declared_elsewhere_moves_without_a_rule() {
+        let (client, fake, include) = session("here-static");
+        fake.world().add(Some("dyn-s"), "OUT-2", false);
+        client
+            .move_workspace_to_focused_output("dyn-", 's')
+            .unwrap();
+        assert_eq!(fake.world().named("dyn-s").unwrap().output, "OUT-1");
+        assert_eq!(fs::read_to_string(&include).unwrap(), "");
     }
 
     #[test]
