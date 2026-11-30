@@ -196,6 +196,22 @@ fn parse_include(data: &str) -> anyhow::Result<Rules> {
     Ok(rules)
 }
 
+/// Point each rule at the output its workspace is on now. A rule pins its
+/// workspace, so one left behind by a move would pull the workspace back on
+/// the next reload. A rule whose own output is disconnected stays as it is:
+/// Umbriel parks the workspace elsewhere and returns it with the output.
+fn reconcile(rules: &mut Rules, live: &[NativeWorkspace]) {
+    for (name, rule) in rules {
+        let mut named = live.iter().filter(|w| w.named && w.name == *name);
+        let (Some(ws), None) = (named.next(), named.next()) else {
+            continue;
+        };
+        if ws.output != rule.output && live.iter().any(|w| w.output == rule.output) {
+            rule.output.clone_from(&ws.output);
+        }
+    }
+}
+
 fn replace(path: &Path, content: &str) -> anyhow::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::options().write(true).create_new(true).open(&temp)?;
@@ -386,6 +402,7 @@ impl Client {
             .clone();
         let old = fs::read_to_string(path)?;
         let mut rules = parse_include(&old)?;
+        reconcile(&mut rules, &snapshot);
         rules.insert(
             name.clone(),
             Managed {
@@ -448,6 +465,7 @@ impl Client {
         let mut rules = parse_include(&old)?;
         let entry = rules.remove(&name).context("workspace is not app-owned")?;
         let workspaces = self.workspaces()?;
+        reconcile(&mut rules, &workspaces);
         let ws = find_named(&workspaces, &name)?.context("workspace not found")?;
         ensure!(
             ws.window_count == 0,
@@ -655,6 +673,7 @@ impl Backend for Client {
             "workspace '{name}' not found"
         );
         let mut rules = parse_include(&fs::read_to_string(path)?)?;
+        reconcile(&mut rules, &workspaces);
         rules
             .get_mut(&name)
             .context("workspace is not app-owned")?
@@ -662,7 +681,7 @@ impl Backend for Client {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        // Only the comment changes; Umbriel keeps the native workspace intact.
+        // The rules still describe what is there, so Umbriel changes nothing.
         replace(path, &render(&rules)?)?;
         Ok(ch)
     }
@@ -844,6 +863,26 @@ mod tests {
                 .windows
                 .push(window.clone());
             window
+        }
+
+        /// Move a workspace like the `workspace-move-to-output` action does.
+        fn move_to_output(&mut self, name: &str, output: &str) {
+            let ws = self.named(name).unwrap();
+            let (from, id) = (ws.output.clone(), ws.id.clone());
+            self.deactivate(&from, &id);
+            let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            ws.output = output.to_owned();
+        }
+
+        /// Unplug `output`: its named workspaces park on `fallback`.
+        fn disconnect(&mut self, output: &str, fallback: &str) {
+            self.outputs.retain(|o| o != output);
+            self.active.remove(output);
+            self.workspaces.retain(|w| w.output != output || w.named);
+            for ws in self.workspaces.iter_mut().filter(|w| w.output == output) {
+                ws.output = fallback.to_owned();
+            }
+            self.focused_output = fallback.to_owned();
         }
 
         /// Make another workspace of `output` active when `id` is leaving it.
@@ -1152,6 +1191,31 @@ mod tests {
             .retitle_workspace("dyn-", WorkspaceSelector::Key('s'), Some("x"))
             .unwrap_err();
         assert!(format!("{error:#}").contains("not app-owned"), "{error:#}");
+    }
+
+    #[test]
+    fn a_workspace_moved_to_another_output_stays_there() {
+        let (client, fake, include) = session("moved");
+        switch(&client, "dyn-a", &[]).unwrap();
+        fake.world().move_to_output("dyn-a", "OUT-2");
+        // Creating another workspace reloads a changed include.
+        switch(&client, "dyn-b", &[]).unwrap();
+        assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
+        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        assert_eq!(rules["dyn-a"].output, "OUT-2");
+    }
+
+    #[test]
+    fn a_rule_keeps_its_disconnected_output() {
+        let (client, fake, include) = session("unplugged");
+        switch(&client, "dyn-a", &[]).unwrap();
+        fake.world().disconnect("OUT-1", "OUT-2");
+        switch(&client, "dyn-b", &[]).unwrap();
+        // The workspace returns to OUT-1 when it is plugged in again.
+        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        assert_eq!(rules["dyn-a"].output, "OUT-1");
+        assert_eq!(rules["dyn-b"].output, "OUT-2");
+        assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
     }
 
     #[test]
