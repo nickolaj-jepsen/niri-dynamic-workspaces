@@ -1,12 +1,15 @@
 //! Experimental Umbriel adapter. Native names are declared in a session-owned
 //! include; changing a declaration's name would replace the workspace, not rename it.
+//!
+//! The compositor is reached through the [`Transport`] trait: the real socket
+//! in a session, a scripted compositor in the tests.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +24,75 @@ use crate::backend::{
 use crate::config::{parse_dynamic_name, workspace_name, workspace_name_with_title};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL: Duration = Duration::from_millis(50);
 const HEADER: &str = "# niri-dynamic-workspaces: ";
 
+/// How long the client waits for the compositor to act.
+#[derive(Clone, Copy)]
+struct Timing {
+    /// For a config reload or an action to show its effect.
+    settle: Duration,
+    poll: Duration,
+}
+
+const TIMING: Timing = Timing {
+    settle: Duration::from_secs(2),
+    poll: Duration::from_millis(50),
+};
+
+/// Umbriel's JSON IPC: a request line answered by `{"ok": …}` or `{"err": …}`.
+pub trait Transport: Send + Sync {
+    /// Send `request` and return the reply's `ok` value.
+    fn request(&self, request: &Value) -> anyhow::Result<Value>;
+
+    /// Subscribe to `events`, one JSON line each. A read that sees no event
+    /// for `timeout` fails with a timeout error and can be retried.
+    fn subscribe(&self, events: &[&str], timeout: Duration) -> anyhow::Result<Box<dyn BufRead>>;
+}
+
+/// The compositor's socket, one connection per request.
+struct SocketTransport {
+    socket: PathBuf,
+}
+
+impl SocketTransport {
+    fn connect(&self, request: &Value) -> anyhow::Result<BufReader<UnixStream>> {
+        let mut stream = UnixStream::connect(&self.socket)
+            .with_context(|| format!("connect to Umbriel ({})", self.socket.display()))?;
+        stream.set_write_timeout(Some(IPC_TIMEOUT))?;
+        stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+        serde_json::to_writer(&mut stream, request)?;
+        stream.write_all(b"\n")?;
+        Ok(BufReader::new(stream))
+    }
+}
+
+impl Transport for SocketTransport {
+    fn request(&self, request: &Value) -> anyhow::Result<Value> {
+        let mut line = String::new();
+        self.connect(request)?.read_line(&mut line)?;
+        let mut reply: Value = serde_json::from_str(&line).context("invalid Umbriel IPC reply")?;
+        if let Some(message) = reply.get("err") {
+            bail!("Umbriel: {}", message.as_str().unwrap_or("unknown error"));
+        }
+        Ok(reply
+            .get_mut("ok")
+            .context("missing Umbriel IPC result")?
+            .take())
+    }
+
+    fn subscribe(&self, events: &[&str], timeout: Duration) -> anyhow::Result<Box<dyn BufRead>> {
+        let reader = self.connect(&json!({"cmd":"subscribe", "events":events}))?;
+        reader.get_ref().set_read_timeout(Some(timeout))?;
+        Ok(Box::new(reader))
+    }
+}
+
 pub struct Client {
+    transport: Arc<dyn Transport>,
     socket: PathBuf,
     include: Option<PathBuf>,
     ids: Mutex<Ids>,
+    timing: Timing,
 }
 
 /// UI references are copyable handles; the native string (not its position or
@@ -153,13 +218,28 @@ impl Client {
                 let display = std::env::var("WAYLAND_DISPLAY").ok()?;
                 Some(dir.join(format!("umbriel-{display}.sock")))
             })?;
-        Some(Self {
+        let include = std::env::var_os("NDW_UMBRIEL_INCLUDE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let transport = Arc::new(SocketTransport {
+            socket: socket.clone(),
+        });
+        Some(Self::new(transport, socket, include, TIMING))
+    }
+
+    fn new(
+        transport: Arc<dyn Transport>,
+        socket: PathBuf,
+        include: Option<PathBuf>,
+        timing: Timing,
+    ) -> Self {
+        Self {
+            transport,
             socket,
-            include: std::env::var_os("NDW_UMBRIEL_INCLUDE")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+            include,
             ids: Mutex::default(),
-        })
+            timing,
+        }
     }
 
     pub fn socket(&self) -> &Path {
@@ -170,112 +250,21 @@ impl Client {
         self.workspaces().is_ok()
     }
 
-    fn connect(&self, request: &Value) -> anyhow::Result<BufReader<UnixStream>> {
-        let mut stream = UnixStream::connect(&self.socket)
-            .with_context(|| format!("connect to Umbriel ({})", self.socket.display()))?;
-        stream.set_write_timeout(Some(IPC_TIMEOUT))?;
-        stream.set_read_timeout(Some(IPC_TIMEOUT))?;
-        serde_json::to_writer(&mut stream, request)?;
-        stream.write_all(b"\n")?;
-        Ok(BufReader::new(stream))
+    fn request<T: DeserializeOwned>(&self, request: &Value) -> anyhow::Result<T> {
+        serde_json::from_value(self.transport.request(request)?)
+            .context("unexpected Umbriel IPC result")
     }
 
-    fn request<T: DeserializeOwned>(&self, request: &Value) -> anyhow::Result<T> {
-        let mut line = String::new();
-        self.connect(request)?.read_line(&mut line)?;
-        let reply: Value = serde_json::from_str(&line).context("invalid Umbriel IPC reply")?;
-        if let Some(message) = reply.get("err") {
-            bail!("Umbriel: {}", message.as_str().unwrap_or("unknown error"));
-        }
-        serde_json::from_value(
-            reply
-                .get("ok")
-                .context("missing Umbriel IPC result")?
-                .clone(),
-        )
-        .context("unexpected Umbriel IPC result")
+    fn act(&self, request: &Value) -> anyhow::Result<()> {
+        self.transport.request(request).map(drop)
     }
 
     fn action(&self, action: &str) -> anyhow::Result<()> {
-        self.request(&json!({"cmd":"action", "action":action}))
+        self.act(&json!({"cmd":"action", "action":action}))
     }
 
     fn workspaces(&self) -> anyhow::Result<Vec<NativeWorkspace>> {
         self.request(&json!({"cmd":"workspaces"}))
-    }
-
-    pub fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
-        let mut workspaces = self.workspaces()?;
-        let titles = self
-            .include
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|contents| parse_include(&contents).ok())
-            .unwrap_or_default();
-        // Keep same-named static targets on the focused output first, like the CLI.
-        let output = workspaces
-            .iter()
-            .find(|w| w.focused)
-            .map(|w| w.output.clone());
-        workspaces.sort_by(|a, b| {
-            (Some(&a.output) != output.as_ref(), &a.output, a.index).cmp(&(
-                Some(&b.output) != output.as_ref(),
-                &b.output,
-                b.index,
-            ))
-        });
-        let mut ids = self.ids.lock().unwrap();
-        Ok(workspaces
-            .into_iter()
-            .map(|w| Workspace {
-                id: ids.id(false, &w.id),
-                idx: w.index,
-                name: w.named.then(|| {
-                    titles
-                        .get(&w.name)
-                        .and_then(|m| m.title.as_deref())
-                        .map_or_else(|| w.name.clone(), |t| format!("{} {t}", w.name))
-                }),
-                output: Some(w.output),
-                is_focused: w.focused,
-                is_active: w.active,
-                is_urgent: w.urgent,
-                active_window_id: (!w.focused_window.is_empty())
-                    .then(|| ids.id(true, &w.focused_window)),
-            })
-            .collect())
-    }
-
-    pub fn list_windows(&self) -> anyhow::Result<Vec<Window>> {
-        let windows: Vec<NativeWindow> = self.request(&json!({"cmd":"windows"}))?;
-        let mut ids = self.ids.lock().unwrap();
-        Ok(windows
-            .into_iter()
-            .filter(|w| !w.pinned && !w.workspace.is_empty())
-            .map(|w| Window {
-                workspace_id: Some(ids.id(false, &w.workspace)),
-                is_urgent: false, // Umbriel exposes aggregate urgency on the workspace.
-            })
-            .collect())
-    }
-
-    pub fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64> {
-        let workspaces = self.workspaces()?;
-        let mut matches = workspaces.iter().filter(|w| w.named && w.name == name);
-        let first = matches
-            .next()
-            .with_context(|| format!("workspace '{name}' not found"))?;
-        let preferred = workspaces.iter().find(|w| w.focused).map(|w| &w.output);
-        let ws = if let Some(second) = matches.next() {
-            [first, second]
-                .into_iter()
-                .chain(matches)
-                .find(|w| Some(&w.output) == preferred)
-                .with_context(|| format!("workspace '{name}' exists on multiple outputs"))?
-        } else {
-            first
-        };
-        Ok(self.ids.lock().unwrap().id(false, &ws.id))
     }
 
     fn workspace_by_id(&self, id: u64) -> anyhow::Result<NativeWorkspace> {
@@ -291,13 +280,9 @@ impl Client {
         } else {
             json!(ws.index)
         };
-        self.request(
+        self.act(
             &json!({"cmd":"action", "action":action, "workspace":selector, "output":ws.output}),
         )
-    }
-
-    pub fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()> {
-        self.workspace_action("workspace-switch", &self.workspace_by_id(id)?)
     }
 
     fn focused_window(&self, expected: Option<u64>) -> anyhow::Result<NativeWindow> {
@@ -309,40 +294,6 @@ impl Client {
             );
         }
         Ok(window)
-    }
-
-    pub fn move_window_to_workspace_by_id(
-        &self,
-        id: u64,
-        window: Option<u64>,
-        follow: bool,
-    ) -> anyhow::Result<()> {
-        let ws = self.workspace_by_id(id)?;
-        self.focused_window(window)?;
-        let action = if follow {
-            "window-move-to-workspace"
-        } else {
-            "window-move-to-workspace-silent"
-        };
-        self.workspace_action(action, &ws)
-    }
-
-    pub fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
-        Ok(find_named(&self.workspaces()?, &workspace_name(prefix, ch))?.is_some())
-    }
-
-    pub fn check_move_to_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
-        let workspaces = self.workspaces()?;
-        if let (Some(ws), Some(current)) = (
-            find_named(&workspaces, &workspace_name(prefix, ch))?,
-            workspaces.iter().find(|w| w.focused),
-        ) {
-            ensure!(
-                ws.output == current.output,
-                "moving workspaces between outputs is not supported on Umbriel yet"
-            );
-        }
-        Ok(())
     }
 
     fn include(&self) -> anyhow::Result<&Path> {
@@ -367,6 +318,18 @@ impl Client {
             .open(path.with_extension("ndw-lock"))?;
         lock.lock()?;
         Ok(lock)
+    }
+
+    /// Poll `get` until it yields a value or the compositor had its time.
+    fn wait_for<T>(&self, mut get: impl FnMut() -> anyhow::Result<Option<T>>) -> anyhow::Result<T> {
+        let deadline = Instant::now() + self.timing.settle;
+        loop {
+            if let Some(value) = get()? {
+                return Ok(value);
+            }
+            ensure!(Instant::now() < deadline, "timed out waiting for Umbriel");
+            thread::sleep(self.timing.poll);
+        }
     }
 
     fn apply<T>(
@@ -432,56 +395,240 @@ impl Client {
             },
         );
         let ws = self.apply(path, &old, &rules, || {
-            let ws = wait_for(|| find_named(&self.workspaces()?, &name).map(|ws| ws.filter(|w| w.output == output)))
-                .with_context(|| format!("'{name}' did not appear on '{output}'; check the optional include and dynamic output configuration"))?;
+            let ws = self
+                .wait_for(|| {
+                    find_named(&self.workspaces()?, &name)
+                        .map(|ws| ws.filter(|w| w.output == output))
+                })
+                .with_context(|| {
+                    format!(
+                        "'{name}' did not appear on '{output}'; check the optional include \
+                         and dynamic output configuration"
+                    )
+                })?;
             if focus && !ws.focused {
                 self.workspace_action("workspace-switch", &ws)?;
-                wait_for(|| Ok(self.workspaces()?.into_iter().find(|w| w.id == ws.id && w.focused)))
-                    .with_context(|| format!("Umbriel did not focus '{name}'"))?;
+                self.wait_for(|| {
+                    Ok(self
+                        .workspaces()?
+                        .into_iter()
+                        .find(|w| w.id == ws.id && w.focused))
+                })
+                .with_context(|| format!("Umbriel did not focus '{name}'"))?;
             }
             Ok(ws)
         })?;
         Ok((ws, true))
     }
 
-    pub fn switch_workspace(
+    fn spawn(&self, argv: &[String]) -> anyhow::Result<()> {
+        let command = format!("exec {}", shell_words::join(argv));
+        self.act(&json!({"cmd":"action", "action":"spawn", "command":command}))
+    }
+
+    /// The directory recorded in the include for the workspace with key `ch`,
+    /// if it has one and it is still there.
+    fn cwd(&self, prefix: &str, ch: char) -> anyhow::Result<Option<PathBuf>> {
+        let name = workspace_name(prefix, ch);
+        let rules = parse_include(&fs::read_to_string(self.include()?)?)?;
+        Ok(rules
+            .get(&name)
+            .and_then(|entry| entry.cwd.as_deref())
+            .map(PathBuf::from)
+            .filter(|cwd| cwd.is_absolute() && cwd.is_dir()))
+    }
+
+    /// Drop the rule of the empty workspace for `ch` and wait for Umbriel to
+    /// remove it. Returns its full name, title included.
+    fn retire_empty(&self, prefix: &str, ch: char) -> anyhow::Result<String> {
+        let path = self.include()?;
+        let _lock = Self::lock(path)?;
+        let name = workspace_name(prefix, ch);
+        let old = fs::read_to_string(path)?;
+        let mut rules = parse_include(&old)?;
+        let entry = rules.remove(&name).context("workspace is not app-owned")?;
+        let workspaces = self.workspaces()?;
+        let ws = find_named(&workspaces, &name)?.context("workspace not found")?;
+        ensure!(
+            ws.window_count == 0,
+            "Umbriel can only delete empty workspaces"
+        );
+        self.apply(path, &old, &rules, || {
+            self.wait_for(|| {
+                Ok(find_named(&self.workspaces()?, &name)?
+                    .is_none()
+                    .then_some(()))
+            })
+            .with_context(|| format!("Umbriel did not retire '{name}'"))
+        })?;
+        Ok(workspace_name_with_title(
+            prefix,
+            ch,
+            entry.title.as_deref(),
+        ))
+    }
+
+    fn overlay_events(
         &self,
-        prefix: &str,
-        ch: char,
-        title: Option<&str>,
-        commands: &[Vec<String>],
-        cwd: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let (_, created) = self.create_or_find(prefix, ch, title, cwd, true)?;
-        if created {
-            for command in commands.iter().filter(|c| !c.is_empty()) {
-                self.spawn(command)?;
+        alive: &AtomicBool,
+        on_event: &mut dyn FnMut(OverlayEvent),
+    ) -> anyhow::Result<()> {
+        let mut reader = self
+            .transport
+            .subscribe(&["workspaces", "windows"], Duration::from_millis(500))?;
+        let mut line = String::new();
+        let mut include = self
+            .include
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok());
+        while alive.load(Ordering::Relaxed) {
+            match reader.read_line(&mut line) {
+                Ok(0) => bail!("event stream closed"),
+                Ok(_) => {
+                    line.clear();
+                    on_event(OverlayEvent::Structural);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // An overlay-only rename from a separate CLI has no IPC event.
+                    let current = self
+                        .include
+                        .as_ref()
+                        .and_then(|p| fs::read_to_string(p).ok());
+                    if current != include {
+                        include = current;
+                        on_event(OverlayEvent::Structural);
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-        Ok(created)
+        Ok(())
+    }
+}
+
+impl Backend for Client {
+    fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
+        let mut workspaces = self.workspaces()?;
+        let titles = self
+            .include
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|contents| parse_include(&contents).ok())
+            .unwrap_or_default();
+        // Keep same-named static targets on the focused output first, like the CLI.
+        let output = workspaces
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.output.clone());
+        workspaces.sort_by(|a, b| {
+            (Some(&a.output) != output.as_ref(), &a.output, a.index).cmp(&(
+                Some(&b.output) != output.as_ref(),
+                &b.output,
+                b.index,
+            ))
+        });
+        let mut ids = self.ids.lock().unwrap();
+        Ok(workspaces
+            .into_iter()
+            .map(|w| Workspace {
+                id: ids.id(false, &w.id),
+                idx: w.index,
+                name: w.named.then(|| {
+                    titles
+                        .get(&w.name)
+                        .and_then(|m| m.title.as_deref())
+                        .map_or_else(|| w.name.clone(), |t| format!("{} {t}", w.name))
+                }),
+                output: Some(w.output),
+                is_focused: w.focused,
+                is_active: w.active,
+                is_urgent: w.urgent,
+                active_window_id: (!w.focused_window.is_empty())
+                    .then(|| ids.id(true, &w.focused_window)),
+            })
+            .collect())
     }
 
-    pub fn spawn(&self, argv: &[String]) -> anyhow::Result<()> {
-        let command = format!("exec {}", shell_words::join(argv));
-        self.request(&json!({"cmd":"action", "action":"spawn", "command":command}))
+    fn list_windows(&self) -> anyhow::Result<Vec<Window>> {
+        let windows: Vec<NativeWindow> = self.request(&json!({"cmd":"windows"}))?;
+        let mut ids = self.ids.lock().unwrap();
+        Ok(windows
+            .into_iter()
+            .filter(|w| !w.pinned && !w.workspace.is_empty())
+            .map(|w| Window {
+                workspace_id: Some(ids.id(false, &w.workspace)),
+                is_urgent: false, // Umbriel exposes aggregate urgency on the workspace.
+            })
+            .collect())
     }
 
-    pub fn move_window(
+    fn same_workspace_name(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
+
+    fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64> {
+        let workspaces = self.workspaces()?;
+        let mut matches = workspaces.iter().filter(|w| w.named && w.name == name);
+        let first = matches
+            .next()
+            .with_context(|| format!("workspace '{name}' not found"))?;
+        let preferred = workspaces.iter().find(|w| w.focused).map(|w| &w.output);
+        let ws = if let Some(second) = matches.next() {
+            [first, second]
+                .into_iter()
+                .chain(matches)
+                .find(|w| Some(&w.output) == preferred)
+                .with_context(|| format!("workspace '{name}' exists on multiple outputs"))?
+        } else {
+            first
+        };
+        Ok(self.ids.lock().unwrap().id(false, &ws.id))
+    }
+
+    fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()> {
+        self.workspace_action("workspace-switch", &self.workspace_by_id(id)?)
+    }
+
+    fn move_window_to_workspace_by_id(
         &self,
-        prefix: &str,
-        ch: char,
+        id: u64,
         window: Option<u64>,
         follow: bool,
-    ) -> anyhow::Result<bool> {
-        let focused = self.focused_window(window)?;
-        let (ws, created) = self.create_or_find(prefix, ch, None, None, false)?;
-        let workspace = self.ids.lock().unwrap().id(false, &ws.id);
-        let window = self.ids.lock().unwrap().id(true, &focused.id);
-        self.move_window_to_workspace_by_id(workspace, Some(window), follow)?;
-        Ok(created)
+    ) -> anyhow::Result<()> {
+        let ws = self.workspace_by_id(id)?;
+        self.focused_window(window)?;
+        let action = if follow {
+            "window-move-to-workspace"
+        } else {
+            "window-move-to-workspace-silent"
+        };
+        self.workspace_action(action, &ws)
     }
 
-    pub fn retitle_workspace(
+    fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
+        Ok(find_named(&self.workspaces()?, &workspace_name(prefix, ch))?.is_some())
+    }
+
+    fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
+        let workspaces = self.workspaces()?;
+        if let (Some(ws), Some(current)) = (
+            find_named(&workspaces, &workspace_name(prefix, ch))?,
+            workspaces.iter().find(|w| w.focused),
+        ) {
+            ensure!(
+                ws.output == current.output,
+                "moving workspaces between outputs is not supported on Umbriel yet"
+            );
+        }
+        Ok(())
+    }
+
+    fn retitle_workspace(
         &self,
         prefix: &str,
         target: WorkspaceSelector,
@@ -520,165 +667,20 @@ impl Client {
         Ok(ch)
     }
 
-    /// The directory recorded in the include for the workspace with key `ch`,
-    /// if it has one and it is still there.
-    pub fn cwd(&self, prefix: &str, ch: char) -> anyhow::Result<Option<PathBuf>> {
-        let name = workspace_name(prefix, ch);
-        let rules = parse_include(&fs::read_to_string(self.include()?)?)?;
-        Ok(rules
-            .get(&name)
-            .and_then(|entry| entry.cwd.as_deref())
-            .map(PathBuf::from)
-            .filter(|cwd| cwd.is_absolute() && cwd.is_dir()))
-    }
-
-    pub fn retire_empty(&self, prefix: &str, ch: char) -> anyhow::Result<String> {
-        let path = self.include()?;
-        let _lock = Self::lock(path)?;
-        let name = workspace_name(prefix, ch);
-        let old = fs::read_to_string(path)?;
-        let mut rules = parse_include(&old)?;
-        let entry = rules.remove(&name).context("workspace is not app-owned")?;
-        let workspaces = self.workspaces()?;
-        let ws = find_named(&workspaces, &name)?.context("workspace not found")?;
-        ensure!(
-            ws.window_count == 0,
-            "Umbriel can only delete empty workspaces"
-        );
-        self.apply(path, &old, &rules, || {
-            wait_for(|| {
-                Ok(find_named(&self.workspaces()?, &name)?
-                    .is_none()
-                    .then_some(()))
-            })
-            .with_context(|| format!("Umbriel did not retire '{name}'"))
-        })?;
-        Ok(workspace_name_with_title(
-            prefix,
-            ch,
-            entry.title.as_deref(),
-        ))
-    }
-
-    pub fn run_overlay_event_stream(
-        &self,
-        alive: &AtomicBool,
-        mut on_event: impl FnMut(OverlayEvent),
-    ) {
-        while alive.load(Ordering::Relaxed) {
-            if let Err(e) = self.overlay_events(alive, &mut on_event) {
-                eprintln!("warning: Umbriel overlay event stream: {e:#}");
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
-    }
-
-    fn overlay_events(
-        &self,
-        alive: &AtomicBool,
-        on_event: &mut impl FnMut(OverlayEvent),
-    ) -> anyhow::Result<()> {
-        let mut reader =
-            self.connect(&json!({"cmd":"subscribe", "events":["workspaces", "windows"]}))?;
-        reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(500)))?;
-        let mut line = String::new();
-        let mut include = self
-            .include
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok());
-        while alive.load(Ordering::Relaxed) {
-            match reader.read_line(&mut line) {
-                Ok(0) => bail!("event stream closed"),
-                Ok(_) => {
-                    line.clear();
-                    on_event(OverlayEvent::Structural);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    // An overlay-only rename from a separate CLI has no IPC event.
-                    let current = self
-                        .include
-                        .as_ref()
-                        .and_then(|p| fs::read_to_string(p).ok());
-                    if current != include {
-                        include = current;
-                        on_event(OverlayEvent::Structural);
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Backend for Client {
-    fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
-        Client::list_workspaces(self)
-    }
-
-    fn list_windows(&self) -> anyhow::Result<Vec<Window>> {
-        Client::list_windows(self)
-    }
-
-    fn same_workspace_name(&self, a: &str, b: &str) -> bool {
-        a == b
-    }
-
-    fn workspace_id_by_name(&self, name: &str) -> anyhow::Result<u64> {
-        Client::workspace_id_by_name(self, name)
-    }
-
-    fn focus_workspace_by_id(&self, id: u64) -> anyhow::Result<()> {
-        Client::focus_workspace_by_id(self, id)
-    }
-
-    fn move_window_to_workspace_by_id(
-        &self,
-        id: u64,
-        window: Option<u64>,
-        follow: bool,
-    ) -> anyhow::Result<()> {
-        Client::move_window_to_workspace_by_id(self, id, window, follow)
-    }
-
-    fn dynamic_workspace_exists(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
-        Client::dynamic_workspace_exists(self, prefix, ch)
-    }
-
-    fn move_workspace_to_focused_output(&self, prefix: &str, ch: char) -> anyhow::Result<()> {
-        self.check_move_to_output(prefix, ch)
-    }
-
-    fn retitle_workspace(
-        &self,
-        prefix: &str,
-        target: WorkspaceSelector,
-        title: Option<&str>,
-    ) -> anyhow::Result<char> {
-        Client::retitle_workspace(self, prefix, target, title)
-    }
-
     fn recorded_cwd(&self, prefix: &str, ch: char, _name: &str) -> anyhow::Result<Option<PathBuf>> {
         self.cwd(prefix, ch)
     }
 
     fn switch_workspace(&self, create: &Create<'_>) -> anyhow::Result<Switched> {
+        // The native name carries no title; the include keeps it.
         let title = parse_dynamic_name(create.ws_name, create.prefix).and_then(|(_, title)| title);
-        let created = Client::switch_workspace(
-            self,
-            create.prefix,
-            create.ch,
-            title,
-            create.commands,
-            create.cwd,
-        )?;
+        let (_, created) =
+            self.create_or_find(create.prefix, create.ch, title, create.cwd, true)?;
+        if created {
+            for command in create.commands.iter().filter(|c| !c.is_empty()) {
+                self.spawn(command)?;
+            }
+        }
         Ok(Switched {
             created,
             background: None,
@@ -693,7 +695,12 @@ impl Backend for Client {
         window: Option<u64>,
         follow: bool,
     ) -> anyhow::Result<bool> {
-        Client::move_window(self, prefix, ch, window, follow)
+        let focused = self.focused_window(window)?;
+        let (ws, created) = self.create_or_find(prefix, ch, None, None, false)?;
+        let workspace = self.ids.lock().unwrap().id(false, &ws.id);
+        let window = self.ids.lock().unwrap().id(true, &focused.id);
+        self.move_window_to_workspace_by_id(workspace, Some(window), follow)?;
+        Ok(created)
     }
 
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
@@ -714,7 +721,12 @@ impl Backend for Client {
     fn set_overlay_origin(&self, _id: Option<u64>) {}
 
     fn run_overlay_event_stream(&self, alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent)) {
-        Client::run_overlay_event_stream(self, alive, on_event);
+        while alive.load(Ordering::Relaxed) {
+            if let Err(e) = self.overlay_events(alive, on_event) {
+                eprintln!("warning: Umbriel overlay event stream: {e:#}");
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
 
     fn run_hooks(&self, hooks: &[String], env: &[(String, String)]) {
@@ -741,20 +753,449 @@ fn find_named(
     Ok(first.cloned())
 }
 
-fn wait_for<T>(mut get: impl FnMut() -> anyhow::Result<Option<T>>) -> anyhow::Result<T> {
-    let deadline = Instant::now() + IPC_TIMEOUT;
-    loop {
-        if let Some(value) = get()? {
-            return Ok(value);
-        }
-        ensure!(Instant::now() < deadline, "timed out waiting for Umbriel");
-        thread::sleep(POLL);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+
+    const FAST: Timing = Timing {
+        settle: Duration::from_millis(60),
+        poll: Duration::from_millis(2),
+    };
+
+    struct FakeWorkspace {
+        id: String,
+        name: String,
+        named: bool,
+        output: String,
+        windows: Vec<String>,
+        /// Named by a rule of the include, so a reload without it retires it.
+        declared: bool,
+    }
+
+    /// A scripted Umbriel: two outputs with one workspace each, an include it
+    /// applies on `config-reload`, and the actions the client sends.
+    struct World {
+        include: PathBuf,
+        /// Whether the compositor's config includes the file at all.
+        registered: bool,
+        outputs: Vec<String>,
+        workspaces: Vec<FakeWorkspace>,
+        /// The active workspace's id per output.
+        active: BTreeMap<String, String>,
+        focused_output: String,
+        /// The rules the last reload applied.
+        rules: Vec<(String, String)>,
+        next: u32,
+        spawned: Vec<String>,
+    }
+
+    impl World {
+        fn new(include: PathBuf) -> Self {
+            let mut world = Self {
+                include,
+                registered: true,
+                outputs: vec!["OUT-1".into(), "OUT-2".into()],
+                workspaces: Vec::new(),
+                active: BTreeMap::new(),
+                focused_output: "OUT-1".into(),
+                rules: Vec::new(),
+                next: 0,
+                spawned: Vec::new(),
+            };
+            for output in world.outputs.clone() {
+                let id = world.add(None, &output, false);
+                world.active.insert(output, id);
+            }
+            world
+        }
+
+        fn add(&mut self, name: Option<&str>, output: &str, declared: bool) -> String {
+            self.next += 1;
+            let id = format!("{output}:{}", self.next);
+            self.workspaces.push(FakeWorkspace {
+                id: id.clone(),
+                name: name.unwrap_or_default().to_owned(),
+                named: name.is_some(),
+                output: output.to_owned(),
+                windows: Vec::new(),
+                declared,
+            });
+            id
+        }
+
+        fn named(&self, name: &str) -> Option<&FakeWorkspace> {
+            self.workspaces.iter().find(|w| w.named && w.name == name)
+        }
+
+        fn focused(&self) -> &FakeWorkspace {
+            let id = &self.active[&self.focused_output];
+            self.workspaces.iter().find(|w| w.id == *id).unwrap()
+        }
+
+        fn open_window(&mut self, workspace: &str) -> String {
+            self.next += 1;
+            let window = format!("window-{}", self.next);
+            self.workspaces
+                .iter_mut()
+                .find(|w| w.named && w.name == workspace)
+                .unwrap()
+                .windows
+                .push(window.clone());
+            window
+        }
+
+        /// Make another workspace of `output` active when `id` is leaving it.
+        fn deactivate(&mut self, output: &str, id: &str) {
+            if self.active[output] == id {
+                let other = self
+                    .workspaces
+                    .iter()
+                    .find(|w| w.output == output && w.id != id)
+                    .unwrap();
+                self.active.insert(output.to_owned(), other.id.clone());
+            }
+        }
+
+        fn workspaces_json(&self) -> Value {
+            let list: Vec<Value> = self
+                .workspaces
+                .iter()
+                .map(|ws| {
+                    let index = self
+                        .workspaces
+                        .iter()
+                        .filter(|w| w.output == ws.output)
+                        .position(|w| w.id == ws.id)
+                        .unwrap()
+                        + 1;
+                    let active = self.active[&ws.output] == ws.id;
+                    json!({
+                        "id": ws.id,
+                        "name": if ws.named { ws.name.clone() } else { index.to_string() },
+                        "named": ws.named,
+                        "index": index,
+                        "output": ws.output,
+                        "focused": active && ws.output == self.focused_output,
+                        "active": active,
+                        "urgent": false,
+                        "focused_window": ws.windows.first().cloned().unwrap_or_default(),
+                        "window_count": ws.windows.len(),
+                    })
+                })
+                .collect();
+            json!(list)
+        }
+
+        fn windows_json(&self) -> Value {
+            let list: Vec<Value> = self
+                .workspaces
+                .iter()
+                .flat_map(|ws| {
+                    ws.windows
+                        .iter()
+                        .map(|id| json!({"id": id, "workspace": ws.id, "pinned": false}))
+                })
+                .collect();
+            json!(list)
+        }
+
+        /// Apply the include like Umbriel does: a changed rule set declares
+        /// new names, pins each declared workspace to its rule's output, and
+        /// retires names without a rule. Nothing happens when the config does
+        /// not include the file or the file does not parse.
+        fn reload(&mut self) {
+            if !self.registered {
+                return;
+            }
+            let text = fs::read_to_string(&self.include).unwrap_or_default();
+            let Ok(document) = text.parse::<toml::Table>() else {
+                return;
+            };
+            let rules: Vec<(String, String)> = document
+                .get("workspace")
+                .and_then(toml::Value::as_array)
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|rule| {
+                            (
+                                rule["name"].as_str().unwrap().to_owned(),
+                                rule["output"].as_str().unwrap().to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if rules == self.rules {
+                return;
+            }
+            let retired: Vec<(String, String)> = self
+                .workspaces
+                .iter()
+                .filter(|w| w.declared && !rules.iter().any(|(name, _)| *name == w.name))
+                .map(|w| (w.output.clone(), w.id.clone()))
+                .collect();
+            for (output, id) in retired {
+                let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+                ws.declared = false;
+                ws.named = false;
+                if ws.windows.is_empty() {
+                    self.deactivate(&output, &id);
+                    self.workspaces.retain(|w| w.id != id);
+                }
+            }
+            for (name, output) in &rules {
+                if !self.outputs.contains(output) {
+                    continue;
+                }
+                let Some(ws) = self.named(name) else {
+                    self.add(Some(name), output, true);
+                    continue;
+                };
+                if ws.output != *output {
+                    let (from, id) = (ws.output.clone(), ws.id.clone());
+                    self.deactivate(&from, &id);
+                    self.next += 1;
+                    let moved = format!("{output}:{}", self.next);
+                    let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+                    ws.output.clone_from(output);
+                    ws.id = moved;
+                }
+            }
+            self.rules = rules;
+        }
+
+        /// The workspace an action's `workspace` and `output` fields select.
+        fn selected(&self, request: &Value) -> anyhow::Result<String> {
+            let output = request["output"].as_str().unwrap_or(&self.focused_output);
+            let on_output = || self.workspaces.iter().filter(|w| w.output == output);
+            let found = match &request["workspace"] {
+                Value::String(name) => on_output().find(|w| w.named && w.name == *name),
+                index => on_output().nth(index.as_u64().unwrap() as usize - 1),
+            };
+            Ok(found.context("Umbriel: unknown workspace")?.id.clone())
+        }
+
+        fn focus(&mut self, id: &str) {
+            let output = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .unwrap()
+                .output
+                .clone();
+            self.active.insert(output.clone(), id.to_owned());
+            self.focused_output = output;
+        }
+
+        fn action(&mut self, request: &Value) -> anyhow::Result<Value> {
+            match request["action"].as_str().unwrap() {
+                "config-reload" => self.reload(),
+                "workspace-switch" => {
+                    let id = self.selected(request)?;
+                    self.focus(&id);
+                }
+                action @ ("window-move-to-workspace" | "window-move-to-workspace-silent") => {
+                    let target = self.selected(request)?;
+                    let from = self.focused().id.clone();
+                    let source = self.workspaces.iter_mut().find(|w| w.id == from).unwrap();
+                    ensure!(!source.windows.is_empty(), "Umbriel: no focused window");
+                    let window = source.windows.remove(0);
+                    let ws = self.workspaces.iter_mut().find(|w| w.id == target).unwrap();
+                    ws.windows.push(window);
+                    if action == "window-move-to-workspace" {
+                        self.focus(&target);
+                    }
+                }
+                "spawn" => self
+                    .spawned
+                    .push(request["command"].as_str().unwrap().to_owned()),
+                other => bail!("Umbriel: unknown action: {other}"),
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    struct Fake(Mutex<World>);
+
+    impl Fake {
+        fn world(&self) -> std::sync::MutexGuard<'_, World> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl Transport for Fake {
+        fn request(&self, request: &Value) -> anyhow::Result<Value> {
+            let mut world = self.world();
+            match request["cmd"].as_str().unwrap() {
+                "workspaces" => Ok(world.workspaces_json()),
+                "windows" => Ok(world.windows_json()),
+                "focused-window" => {
+                    let ws = world.focused();
+                    let window = ws.windows.first().context("Umbriel: no focused window")?;
+                    Ok(json!({"id": window, "workspace": ws.id, "pinned": false}))
+                }
+                "action" => world.action(request),
+                other => bail!("Umbriel: unknown command: {other}"),
+            }
+        }
+
+        fn subscribe(
+            &self,
+            _events: &[&str],
+            _timeout: Duration,
+        ) -> anyhow::Result<Box<dyn BufRead>> {
+            bail!("the scripted compositor has no event stream")
+        }
+    }
+
+    /// A client on a scripted compositor whose config includes an empty,
+    /// app-owned file.
+    fn session(label: &str) -> (Client, Arc<Fake>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ndw-umbriel-{label}-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let include = dir.join("workspaces.toml");
+        fs::write(&include, "").unwrap();
+        let fake = Arc::new(Fake(Mutex::new(World::new(include.clone()))));
+        let client = Client::new(
+            fake.clone(),
+            PathBuf::from("/fake.sock"),
+            Some(include.clone()),
+            FAST,
+        );
+        (client, fake, include)
+    }
+
+    fn argv(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    /// Switch to the workspace `ws_name` names, with the `dyn-` prefix.
+    fn switch(client: &Client, ws_name: &str, commands: &[Vec<String>]) -> anyhow::Result<bool> {
+        let (ch, _) = parse_dynamic_name(ws_name, "dyn-").unwrap();
+        let create = Create {
+            prefix: "dyn-",
+            ch,
+            ws_name,
+            commands,
+            cwd: None,
+        };
+        Ok(client.switch_workspace(&create)?.created)
+    }
+
+    #[test]
+    fn creating_a_workspace_declares_focuses_and_spawns_once() {
+        let (client, fake, include) = session("create");
+        let commands = [argv("kitty --hold"), Vec::new()];
+        assert!(switch(&client, "dyn-a Project", &commands).unwrap());
+        {
+            let world = fake.world();
+            let ws = world.named("dyn-a").expect("declared by its native name");
+            assert_eq!(ws.output, "OUT-1");
+            assert_eq!(world.focused().id, ws.id);
+            assert_eq!(world.spawned, ["exec kitty --hold"]);
+        }
+        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        assert_eq!(rules["dyn-a"].title.as_deref(), Some("Project"));
+
+        // Focus elsewhere; switching back finds it and spawns nothing more.
+        fake.world().focus("OUT-2:2");
+        assert!(!switch(&client, "dyn-a", &commands).unwrap());
+        let world = fake.world();
+        assert_eq!(world.focused().name, "dyn-a");
+        assert_eq!(world.spawned.len(), 1);
+    }
+
+    #[test]
+    fn an_unregistered_include_rolls_back_and_spawns_nothing() {
+        let (client, fake, include) = session("unregistered");
+        fake.world().registered = false;
+        let error = switch(&client, "dyn-z", &[argv("kitty")]).unwrap_err();
+        assert!(format!("{error:#}").contains("did not appear"), "{error:#}");
+        assert_eq!(fs::read_to_string(&include).unwrap(), "");
+        assert!(fake.world().spawned.is_empty());
+    }
+
+    #[test]
+    fn a_title_stays_out_of_the_native_name() {
+        let (client, fake, _) = session("title");
+        switch(&client, "dyn-a", &[]).unwrap();
+        let key = client
+            .retitle_workspace("dyn-", WorkspaceSelector::Focused, Some(" Renamed "))
+            .unwrap();
+        assert_eq!(key, 'a');
+        assert!(fake.world().named("dyn-a").is_some());
+        let listed = client.list_workspaces().unwrap();
+        assert!(listed
+            .iter()
+            .any(|w| w.is_focused && w.name.as_deref() == Some("dyn-a Renamed")));
+        // Clearing it leaves the bare name.
+        client
+            .retitle_workspace("dyn-", WorkspaceSelector::Key('a'), None)
+            .unwrap();
+        let listed = client.list_workspaces().unwrap();
+        assert!(listed.iter().any(|w| w.name.as_deref() == Some("dyn-a")));
+    }
+
+    #[test]
+    fn a_workspace_without_a_rule_cannot_be_retitled() {
+        let (client, fake, _) = session("static");
+        fake.world().add(Some("dyn-s"), "OUT-1", false);
+        let error = client
+            .retitle_workspace("dyn-", WorkspaceSelector::Key('s'), Some("x"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not app-owned"), "{error:#}");
+    }
+
+    #[test]
+    fn only_an_empty_workspace_is_retired() {
+        let (client, fake, include) = session("retire");
+        switch(&client, "dyn-a Project", &[]).unwrap();
+        fake.world().open_window("dyn-a");
+        assert!(client.begin_delete("dyn-", 'a').is_err());
+        assert!(fake.world().named("dyn-a").is_some());
+
+        fake.world()
+            .workspaces
+            .iter_mut()
+            .for_each(|w| w.windows.clear());
+        let pending = client.begin_delete("dyn-", 'a').unwrap();
+        assert_eq!(pending.name, "dyn-a Project");
+        assert!(fake.world().named("dyn-a").is_none());
+        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn moving_a_window_creates_the_workspace_and_can_stay_behind() {
+        let (client, fake, _) = session("move");
+        switch(&client, "dyn-a", &[]).unwrap();
+        let window = fake.world().open_window("dyn-a");
+        assert!(client
+            .move_window("dyn-", 'b', "dyn-b", None, false)
+            .unwrap());
+        let world = fake.world();
+        assert_eq!(world.named("dyn-b").unwrap().windows, [window]);
+        assert_eq!(world.focused().name, "dyn-a");
+        let names: BTreeSet<&str> = world.rules.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["dyn-a", "dyn-b"]));
+    }
+
+    #[test]
+    fn moving_needs_a_focused_window_before_creating_anything() {
+        let (client, fake, _) = session("move-none");
+        assert!(client
+            .move_window("dyn-", 'b', "dyn-b", None, true)
+            .is_err());
+        assert!(fake.world().named("dyn-b").is_none());
+    }
 
     #[test]
     fn generated_include_keeps_title_out_of_native_name() {
