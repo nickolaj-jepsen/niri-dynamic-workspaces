@@ -179,21 +179,26 @@ fn render(rules: &Rules) -> anyhow::Result<String> {
     }
 }
 
+/// The rules an app-owned include declares. Only its header line is read:
+/// every write regenerates the body from it, so a body that was edited, or
+/// written by a version that renders it differently, repairs itself.
 fn parse_include(data: &str) -> anyhow::Result<Rules> {
-    if data.is_empty() {
+    if data.trim().is_empty() {
         return Ok(Rules::new());
     }
     let header = data
         .lines()
         .next()
         .and_then(|line| line.strip_prefix(HEADER))
-        .context("include is not an app-owned workspace file")?;
-    let rules = serde_json::from_str(header)?;
-    ensure!(
-        render(&rules)? == data,
-        "app-owned workspace include was edited externally"
-    );
-    Ok(rules)
+        .context("not a workspace file of this app; it is left untouched")?;
+    serde_json::from_str(header).context("damaged header line; empty the file to start over")
+}
+
+/// The include's content and the rules it declares.
+fn load(path: &Path) -> anyhow::Result<(String, Rules)> {
+    let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let rules = parse_include(&data).with_context(|| path.display().to_string())?;
+    Ok((data, rules))
 }
 
 /// Point each rule at the output its workspace is on now. A rule pins its
@@ -348,6 +353,37 @@ impl Client {
         }
     }
 
+    /// Why Umbriel's active config disagrees with the include after a reload:
+    /// `declared` says whether the include has a rule for `name`. `None` when
+    /// the config matches it, so the cause lies elsewhere.
+    fn unapplied(&self, path: &Path, name: &str, declared: bool) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Active {
+            #[serde(rename = "override")]
+            overridden: bool,
+            value: Vec<Value>,
+        }
+        // Asked before the rollback, while the include still holds the change.
+        let active: Active = self
+            .request(&json!({"cmd":"config-get", "args":["workspace"]}))
+            .ok()?;
+        if active.overridden {
+            return Some(
+                "a runtime `umbriel config set workspace` override hides the config files; \
+                 run `umbriel config unset workspace`"
+                    .to_owned(),
+            );
+        }
+        let loaded = active.value.iter().any(|rule| rule["name"] == name);
+        (loaded != declared).then(|| {
+            format!(
+                "Umbriel did not load {}. Either its config has an error (run `umbriel \
+                 config validate`), or it does not include the file (see docs/umbriel.md)",
+                path.display()
+            )
+        })
+    }
+
     fn apply<T>(
         &self,
         path: &Path,
@@ -400,8 +436,7 @@ impl Client {
             .context("no focused Umbriel output")?
             .output
             .clone();
-        let old = fs::read_to_string(path)?;
-        let mut rules = parse_include(&old)?;
+        let (old, mut rules) = load(path)?;
         reconcile(&mut rules, &snapshot);
         rules.insert(
             name.clone(),
@@ -417,11 +452,14 @@ impl Client {
                     find_named(&self.workspaces()?, &name)
                         .map(|ws| ws.filter(|w| w.output == output))
                 })
-                .with_context(|| {
-                    format!(
-                        "'{name}' did not appear on '{output}'; check the optional include \
-                         and dynamic output configuration"
-                    )
+                .map_err(|_| {
+                    let reason = self.unapplied(path, &name, true).unwrap_or_else(|| {
+                        format!(
+                            "Umbriel has the rule but made no workspace; output '{output}' \
+                             needs `workspaces = \"dynamic\"`"
+                        )
+                    });
+                    anyhow::anyhow!("'{name}' did not appear on '{output}': {reason}")
                 })?;
             if focus && !ws.focused {
                 self.workspace_action("workspace-switch", &ws)?;
@@ -447,7 +485,7 @@ impl Client {
     /// if it has one and it is still there.
     fn cwd(&self, prefix: &str, ch: char) -> anyhow::Result<Option<PathBuf>> {
         let name = workspace_name(prefix, ch);
-        let rules = parse_include(&fs::read_to_string(self.include()?)?)?;
+        let (_, rules) = load(self.include()?)?;
         Ok(rules
             .get(&name)
             .and_then(|entry| entry.cwd.as_deref())
@@ -461,8 +499,7 @@ impl Client {
         let path = self.include()?;
         let _lock = Self::lock(path)?;
         let name = workspace_name(prefix, ch);
-        let old = fs::read_to_string(path)?;
-        let mut rules = parse_include(&old)?;
+        let (old, mut rules) = load(path)?;
         let entry = rules.remove(&name).context("workspace is not app-owned")?;
         let workspaces = self.workspaces()?;
         reconcile(&mut rules, &workspaces);
@@ -477,7 +514,12 @@ impl Client {
                     .is_none()
                     .then_some(()))
             })
-            .with_context(|| format!("Umbriel did not retire '{name}'"))
+            .map_err(|_| {
+                let reason = self
+                    .unapplied(path, &name, false)
+                    .unwrap_or_else(|| "it still has the workspace".to_owned());
+                anyhow::anyhow!("Umbriel did not retire '{name}': {reason}")
+            })
         })?;
         Ok(workspace_name_with_title(
             prefix,
@@ -672,7 +714,7 @@ impl Backend for Client {
             find_named(&workspaces, &name)?.is_some(),
             "workspace '{name}' not found"
         );
-        let mut rules = parse_include(&fs::read_to_string(path)?)?;
+        let (_, mut rules) = load(path)?;
         reconcile(&mut rules, &workspaces);
         rules
             .get_mut(&name)
@@ -799,6 +841,10 @@ mod tests {
         include: PathBuf,
         /// Whether the compositor's config includes the file at all.
         registered: bool,
+        /// A runtime `config set workspace` shadows every config file.
+        overridden: bool,
+        /// Outputs with a fixed workspace list, where a rule creates nothing.
+        fixed: BTreeSet<String>,
         outputs: Vec<String>,
         workspaces: Vec<FakeWorkspace>,
         /// The active workspace's id per output.
@@ -815,6 +861,8 @@ mod tests {
             let mut world = Self {
                 include,
                 registered: true,
+                overridden: false,
+                fixed: BTreeSet::new(),
                 outputs: vec!["OUT-1".into(), "OUT-2".into()],
                 workspaces: Vec::new(),
                 active: BTreeMap::new(),
@@ -945,7 +993,7 @@ mod tests {
         /// retires names without a rule. Nothing happens when the config does
         /// not include the file or the file does not parse.
         fn reload(&mut self) {
-            if !self.registered {
+            if !self.registered || self.overridden {
                 return;
             }
             let text = fs::read_to_string(&self.include).unwrap_or_default();
@@ -990,7 +1038,9 @@ mod tests {
                     continue;
                 }
                 let Some(ws) = self.named(name) else {
-                    self.add(Some(name), output, true);
+                    if !self.fixed.contains(output) {
+                        self.add(Some(name), output, true);
+                    }
                     continue;
                 };
                 if ws.output != *output {
@@ -1077,6 +1127,15 @@ mod tests {
                     Ok(json!({"id": window, "workspace": ws.id, "pinned": false}))
                 }
                 "action" => world.action(request),
+                "config-get" => {
+                    assert_eq!(request["args"], json!(["workspace"]));
+                    let value: Vec<Value> = world
+                        .rules
+                        .iter()
+                        .map(|(name, output)| json!({"name": name, "output": output}))
+                        .collect();
+                    Ok(json!({"override": world.overridden, "value": value}))
+                }
                 other => bail!("Umbriel: unknown command: {other}"),
             }
         }
@@ -1157,9 +1216,58 @@ mod tests {
         let (client, fake, include) = session("unregistered");
         fake.world().registered = false;
         let error = switch(&client, "dyn-z", &[argv("kitty")]).unwrap_err();
-        assert!(format!("{error:#}").contains("did not appear"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("did not appear"), "{message}");
+        assert!(message.contains("does not include the file"), "{message}");
         assert_eq!(fs::read_to_string(&include).unwrap(), "");
         assert!(fake.world().spawned.is_empty());
+    }
+
+    #[test]
+    fn a_failed_create_names_what_ignored_the_include() {
+        let (client, fake, _) = session("override");
+        fake.world().overridden = true;
+        let error = switch(&client, "dyn-z", &[]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("config unset workspace"),
+            "{error:#}"
+        );
+
+        let (client, fake, _) = session("fixed");
+        fake.world().fixed.insert("OUT-1".into());
+        let error = switch(&client, "dyn-z", &[]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("workspaces = \"dynamic\""),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn an_edited_include_body_repairs_itself() {
+        let (client, fake, include) = session("edited");
+        switch(&client, "dyn-a Project", &[]).unwrap();
+        let mut edited = fs::read_to_string(&include).unwrap();
+        edited.push_str("\n# a stray edit\n");
+        fs::write(&include, edited).unwrap();
+
+        switch(&client, "dyn-b", &[]).unwrap();
+        client
+            .retitle_workspace("dyn-", WorkspaceSelector::Key('a'), Some("Renamed"))
+            .unwrap();
+        let contents = fs::read_to_string(&include).unwrap();
+        assert!(!contents.contains("stray"), "{contents}");
+        client.begin_delete("dyn-", 'b').unwrap();
+        assert!(fake.world().named("dyn-b").is_none());
+    }
+
+    #[test]
+    fn a_file_the_app_did_not_write_is_left_alone() {
+        let (client, _, include) = session("foreign");
+        let theirs = "[[workspace]]\nname = \"mine\"\n";
+        fs::write(&include, theirs).unwrap();
+        let error = switch(&client, "dyn-a", &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("left untouched"), "{error:#}");
+        assert_eq!(fs::read_to_string(&include).unwrap(), theirs);
     }
 
     #[test]
@@ -1279,8 +1387,10 @@ mod tests {
             parse_include(&contents).unwrap()["dyn-b"].title,
             rules["dyn-b"].title
         );
-        assert!(parse_include(&format!("{contents}\n# external edit")).is_err());
+        // Only the header counts, so an edited body still parses.
+        assert!(parse_include(&format!("{contents}\n# external edit")).is_ok());
         assert!(parse_include("[[workspace]]\nname='user-owned'").is_err());
+        assert!(parse_include(&format!("{HEADER}not json\n")).is_err());
         assert!(parse_include(&render(&Rules::new()).unwrap())
             .unwrap()
             .is_empty());
