@@ -12,34 +12,31 @@ without any mappings.
 ## Enable dynamic keys
 
 Umbriel has no native IPC action to create a named workspace. This backend
-uses an **app-owned, per-session file** for workspace rules. Add this to your
+declares them in a file it owns, which Umbriel includes. Add the file to your
 Umbriel config (or add the path to your existing `[include.optional]` list):
 
 ```toml
 [include.optional]
-files = ["$NDW_UMBRIEL_INCLUDE"]
+files = ["$XDG_RUNTIME_DIR/niri-dynamic-workspaces/umbriel.toml"]
 ```
 
-Start Umbriel through a wrapper like this so the compositor and keybind commands
-inherit the same path. This needs to wrap **Umbriel itself**, not individual
-keybinds or the app's daemon:
+The app makes the file when it first creates a workspace; nothing has to
+exist beforehand. It replaces only that file, reloads Umbriel, and checks that
+the expected workspace appeared before launching programs. The workflow
+requires Umbriel's dynamic inventory on the output where you create workspaces
+(`workspaces = "dynamic"`, the default).
 
-```sh
-#!/bin/sh
-set -eu
-session=$(mktemp -d "$XDG_RUNTIME_DIR/ndw-umbriel.XXXXXXXX")
-trap 'rm -rf -- "$session"' EXIT
-export NDW_UMBRIEL_INCLUDE="$session/workspaces.toml"
-: > "$NDW_UMBRIEL_INCLUDE"
-umbriel "$@"
-```
+The file records which run of the compositor wrote it. A restarted Umbriel
+loads the rules its last run left, and the app's next call (the daemon
+starting, or the first keybind) clears them, so each key creates its workspace
+again. Restarting the workspace app alone clears nothing.
 
-Do not point the variable at your main config or a file you edit. The backend
-replaces only the generated file, reloads Umbriel, and checks that the expected
-workspace appeared before launching programs. A new compositor session gets a
-fresh include; restarting the workspace app alone does not clear its workspaces.
-The workflow requires Umbriel's dynamic inventory on the output where you create
-workspaces (`workspaces = "dynamic"`, the default).
+To keep the file elsewhere, set `NDW_UMBRIEL_INCLUDE` to an absolute path and
+include that path instead. Umbriel and everything that runs the app must see
+the same value, so set it where the session's environment is set. A second
+Umbriel in the same login (a nested one, say) needs its own file this way.
+The app refuses to touch a file it did not write, and rewrites one it did, so
+do not point the variable at your main config or a file you edit.
 
 For example, in Umbriel's `[keybinds]`:
 

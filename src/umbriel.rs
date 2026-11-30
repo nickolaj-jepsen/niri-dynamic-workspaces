@@ -1,11 +1,14 @@
-//! Experimental Umbriel adapter. Native names are declared in a session-owned
-//! include; changing a declaration's name would replace the workspace, not rename it.
+//! Experimental Umbriel adapter. Native names are declared in an include this
+//! app owns; changing a declaration's name would replace the workspace, not
+//! rename it. The include is stamped with the compositor run that wrote it, so
+//! rules left over by an earlier run are dropped instead of trusted.
 //!
 //! The compositor is reached through the [`Transport`] trait: the real socket
 //! in a session, a scripted compositor in the tests.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +47,9 @@ pub trait Transport: Send + Sync {
     /// Send `request` and return the reply's `ok` value.
     fn request(&self, request: &Value) -> anyhow::Result<Value>;
 
+    /// Identifies this run of the compositor; a restarted one differs.
+    fn session(&self) -> anyhow::Result<String>;
+
     /// Subscribe to `events`, one JSON line each. A read that sees no event
     /// for `timeout` fails with a timeout error and can be retried.
     fn subscribe(&self, events: &[&str], timeout: Duration) -> anyhow::Result<Box<dyn BufRead>>;
@@ -78,6 +84,19 @@ impl Transport for SocketTransport {
             .get_mut("ok")
             .context("missing Umbriel IPC result")?
             .take())
+    }
+
+    /// The socket file is made anew by every compositor run, even at the
+    /// same path, so its inode and creation time tell the runs apart.
+    fn session(&self) -> anyhow::Result<String> {
+        let socket = fs::metadata(&self.socket)
+            .with_context(|| format!("inspect Umbriel socket {}", self.socket.display()))?;
+        Ok(format!(
+            "{}:{}.{}",
+            socket.ino(),
+            socket.mtime(),
+            socket.mtime_nsec()
+        ))
     }
 
     fn subscribe(&self, events: &[&str], timeout: Duration) -> anyhow::Result<Box<dyn BufRead>> {
@@ -161,7 +180,22 @@ struct Include {
     workspace: Vec<Rule>,
 }
 
-fn render(rules: &Rules) -> anyhow::Result<String> {
+/// The header line's payload: the rules, and the compositor run they are for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    session: String,
+    workspaces: Rules,
+}
+
+/// Where the include lives unless `NDW_UMBRIEL_INCLUDE` names another file.
+fn default_include(runtime_dir: &Path) -> PathBuf {
+    runtime_dir
+        .join("niri-dynamic-workspaces")
+        .join("umbriel.toml")
+}
+
+fn render(session: &str, rules: &Rules) -> anyhow::Result<String> {
     let workspace = rules
         .iter()
         .map(|(name, entry)| Rule {
@@ -169,7 +203,10 @@ fn render(rules: &Rules) -> anyhow::Result<String> {
             output: entry.output.clone(),
         })
         .collect();
-    let header = format!("{HEADER}{}\n", serde_json::to_string(rules)?);
+    let header = format!(
+        "{HEADER}{}\n",
+        json!({"session": session, "workspaces": rules})
+    );
     let include = Include { workspace };
     // An explicit `workspace = []` would wipe rules from earlier includes.
     if include.workspace.is_empty() {
@@ -179,26 +216,46 @@ fn render(rules: &Rules) -> anyhow::Result<String> {
     }
 }
 
-/// The rules an app-owned include declares. Only its header line is read:
-/// every write regenerates the body from it, so a body that was edited, or
-/// written by a version that renders it differently, repairs itself.
-fn parse_include(data: &str) -> anyhow::Result<Rules> {
+/// The rules an app-owned include declares and the compositor run they are
+/// for. Only its header line is read: every write regenerates the body from
+/// it, so a body that was edited, or written by a version that renders it
+/// differently, repairs itself.
+///
+/// The run is `None` for an empty file, and for a header from before runs
+/// were recorded, whose file was always made fresh for its session.
+fn parse_include(data: &str) -> anyhow::Result<(Option<String>, Rules)> {
     if data.trim().is_empty() {
-        return Ok(Rules::new());
+        return Ok((None, Rules::new()));
     }
     let header = data
         .lines()
         .next()
         .and_then(|line| line.strip_prefix(HEADER))
         .context("not a workspace file of this app; it is left untouched")?;
-    serde_json::from_str(header).context("damaged header line; empty the file to start over")
+    if let Ok(header) = serde_json::from_str::<Header>(header) {
+        return Ok((Some(header.session), header.workspaces));
+    }
+    let rules = serde_json::from_str(header)
+        .context("damaged header line; empty the file to start over")?;
+    Ok((None, rules))
 }
 
-/// The include's content and the rules it declares.
-fn load(path: &Path) -> anyhow::Result<(String, Rules)> {
-    let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let rules = parse_include(&data).with_context(|| path.display().to_string())?;
-    Ok((data, rules))
+/// The include's content; a file that is not there yet reads as empty.
+fn read_include(path: &Path) -> anyhow::Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The include, locked for a change, with the rules of this compositor run.
+struct Opened<'a> {
+    path: &'a Path,
+    session: String,
+    /// The content to restore when Umbriel does not apply the change.
+    old: String,
+    rules: Rules,
+    _lock: File,
 }
 
 /// Point each rule at the output its workspace is on now. A rule pins its
@@ -241,7 +298,11 @@ impl Client {
             })?;
         let include = std::env::var_os("NDW_UMBRIEL_INCLUDE")
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(|| {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty())?;
+                Some(default_include(Path::new(&dir)))
+            });
         let transport = Arc::new(SocketTransport {
             socket: socket.clone(),
         });
@@ -318,16 +379,77 @@ impl Client {
     }
 
     fn include(&self) -> anyhow::Result<&Path> {
-        let path = self
-            .include
-            .as_deref()
-            .context("set up NDW_UMBRIEL_INCLUDE to manage named Umbriel workspaces")?;
-        ensure!(path.is_absolute(), "NDW_UMBRIEL_INCLUDE must be absolute");
+        let path = self.include.as_deref().context(
+            "set XDG_RUNTIME_DIR or NDW_UMBRIEL_INCLUDE to manage named Umbriel workspaces",
+        )?;
         ensure!(
-            fs::symlink_metadata(path)?.is_file(),
-            "NDW_UMBRIEL_INCLUDE must be a regular file"
+            path.is_absolute(),
+            "the workspace include {} must be an absolute path",
+            path.display()
         );
+        // Never written through a link: the target could be anyone's file.
+        if let Ok(found) = fs::symlink_metadata(path) {
+            ensure!(found.is_file(), "{} must be a regular file", path.display());
+        }
         Ok(path)
+    }
+
+    /// The rules of this compositor run, for reading. None when the include
+    /// is not there yet or an earlier run left it.
+    fn rules(&self) -> anyhow::Result<Rules> {
+        let path = self.include()?;
+        let (owner, rules) =
+            parse_include(&read_include(path)?).with_context(|| path.display().to_string())?;
+        match owner {
+            Some(owner) if owner != self.transport.session()? => Ok(Rules::new()),
+            _ => Ok(rules),
+        }
+    }
+
+    /// Lock the include for a change. Rules an earlier compositor run left
+    /// behind are cleared first: Umbriel loaded them when it started, and
+    /// their empty workspaces would pass for ones this run created.
+    fn open(&self) -> anyhow::Result<Opened<'_>> {
+        let path = self.include()?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let lock = Self::lock(path)?;
+        let session = self.transport.session()?;
+        let mut old = read_include(path)?;
+        let (owner, mut rules) = parse_include(&old).with_context(|| path.display().to_string())?;
+        if owner.is_some_and(|owner| owner != session) {
+            let stale = std::mem::take(&mut rules);
+            old = render(&session, &rules)?;
+            replace(path, &old)?;
+            self.action("config-reload")?;
+            // Best effort: a name also declared elsewhere stays.
+            let _ = self.wait_for(|| {
+                let live = self.workspaces()?;
+                let gone = !live.iter().any(|w| w.named && stale.contains_key(&w.name));
+                Ok(gone.then_some(()))
+            });
+        }
+        Ok(Opened {
+            path,
+            session,
+            old,
+            rules,
+            _lock: lock,
+        })
+    }
+
+    /// Clear what an earlier compositor run left in the include, before
+    /// anything lists its leftover workspaces.
+    pub fn start_session(&self) -> anyhow::Result<()> {
+        let path = self.include()?;
+        let Ok((Some(owner), _)) = parse_include(&read_include(path)?) else {
+            return Ok(());
+        };
+        if owner != self.transport.session()? {
+            self.open()?;
+        }
+        Ok(())
     }
 
     fn lock(path: &Path) -> anyhow::Result<File> {
@@ -384,19 +506,20 @@ impl Client {
         })
     }
 
+    /// Write `rules` to the opened include and reload; when `confirm` does
+    /// not see their effect, put the previous content back.
     fn apply<T>(
         &self,
-        path: &Path,
-        old: &str,
+        include: &Opened<'_>,
         rules: &Rules,
         confirm: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        replace(path, &render(rules)?)?;
+        replace(include.path, &render(&include.session, rules)?)?;
         match self.action("config-reload").and_then(|()| confirm()) {
             Ok(result) => Ok(result),
             Err(e) => {
                 if let Err(rollback) =
-                    replace(path, old).and_then(|()| self.action("config-reload"))
+                    replace(include.path, &include.old).and_then(|()| self.action("config-reload"))
                 {
                     bail!("{e:#}; restoring the previous include also failed: {rollback:#}");
                 }
@@ -421,8 +544,7 @@ impl Client {
             }
             return Ok((ws, false));
         }
-        let path = self.include()?;
-        let _lock = Self::lock(path)?;
+        let include = self.open()?;
         let snapshot = self.workspaces()?;
         if let Some(ws) = find_named(&snapshot, &name)? {
             if focus {
@@ -436,7 +558,7 @@ impl Client {
             .context("no focused Umbriel output")?
             .output
             .clone();
-        let (old, mut rules) = load(path)?;
+        let mut rules = include.rules.clone();
         reconcile(&mut rules, &snapshot);
         rules.insert(
             name.clone(),
@@ -446,19 +568,21 @@ impl Client {
                 cwd: cwd.map(str::to_owned),
             },
         );
-        let ws = self.apply(path, &old, &rules, || {
+        let ws = self.apply(&include, &rules, || {
             let ws = self
                 .wait_for(|| {
                     find_named(&self.workspaces()?, &name)
                         .map(|ws| ws.filter(|w| w.output == output))
                 })
                 .map_err(|_| {
-                    let reason = self.unapplied(path, &name, true).unwrap_or_else(|| {
-                        format!(
-                            "Umbriel has the rule but made no workspace; output '{output}' \
+                    let reason = self
+                        .unapplied(include.path, &name, true)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Umbriel has the rule but made no workspace; output '{output}' \
                              needs `workspaces = \"dynamic\"`"
-                        )
-                    });
+                            )
+                        });
                     anyhow::anyhow!("'{name}' did not appear on '{output}': {reason}")
                 })?;
             if focus && !ws.focused {
@@ -485,8 +609,8 @@ impl Client {
     /// if it has one and it is still there.
     fn cwd(&self, prefix: &str, ch: char) -> anyhow::Result<Option<PathBuf>> {
         let name = workspace_name(prefix, ch);
-        let (_, rules) = load(self.include()?)?;
-        Ok(rules
+        Ok(self
+            .rules()?
             .get(&name)
             .and_then(|entry| entry.cwd.as_deref())
             .map(PathBuf::from)
@@ -496,10 +620,9 @@ impl Client {
     /// Drop the rule of the empty workspace for `ch` and wait for Umbriel to
     /// remove it. Returns its full name, title included.
     fn retire_empty(&self, prefix: &str, ch: char) -> anyhow::Result<String> {
-        let path = self.include()?;
-        let _lock = Self::lock(path)?;
+        let include = self.open()?;
         let name = workspace_name(prefix, ch);
-        let (old, mut rules) = load(path)?;
+        let mut rules = include.rules.clone();
         let entry = rules.remove(&name).context("workspace is not app-owned")?;
         let workspaces = self.workspaces()?;
         reconcile(&mut rules, &workspaces);
@@ -508,7 +631,7 @@ impl Client {
             ws.window_count == 0,
             "Umbriel can only delete empty workspaces"
         );
-        self.apply(path, &old, &rules, || {
+        self.apply(&include, &rules, || {
             self.wait_for(|| {
                 Ok(find_named(&self.workspaces()?, &name)?
                     .is_none()
@@ -516,7 +639,7 @@ impl Client {
             })
             .map_err(|_| {
                 let reason = self
-                    .unapplied(path, &name, false)
+                    .unapplied(include.path, &name, false)
                     .unwrap_or_else(|| "it still has the workspace".to_owned());
                 anyhow::anyhow!("Umbriel did not retire '{name}': {reason}")
             })
@@ -574,12 +697,7 @@ impl Client {
 impl Backend for Client {
     fn list_workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
         let mut workspaces = self.workspaces()?;
-        let titles = self
-            .include
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|contents| parse_include(&contents).ok())
-            .unwrap_or_default();
+        let titles = self.rules().unwrap_or_default();
         // Keep same-named static targets on the focused output first, like the CLI.
         let output = workspaces
             .iter()
@@ -694,8 +812,7 @@ impl Backend for Client {
         target: WorkspaceSelector,
         title: Option<&str>,
     ) -> anyhow::Result<char> {
-        let path = self.include()?;
-        let _lock = Self::lock(path)?;
+        let include = self.open()?;
         let workspaces = self.workspaces()?;
         let name = match target {
             WorkspaceSelector::Key(ch) => workspace_name(prefix, ch),
@@ -714,7 +831,7 @@ impl Backend for Client {
             find_named(&workspaces, &name)?.is_some(),
             "workspace '{name}' not found"
         );
-        let (_, mut rules) = load(path)?;
+        let mut rules = include.rules.clone();
         reconcile(&mut rules, &workspaces);
         rules
             .get_mut(&name)
@@ -724,7 +841,7 @@ impl Backend for Client {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         // The rules still describe what is there, so Umbriel changes nothing.
-        replace(path, &render(&rules)?)?;
+        replace(include.path, &render(&include.session, &rules)?)?;
         Ok(ch)
     }
 
@@ -854,6 +971,8 @@ mod tests {
         rules: Vec<(String, String)>,
         next: u32,
         spawned: Vec<String>,
+        /// Which run of the compositor this is.
+        session: String,
     }
 
     impl World {
@@ -870,6 +989,7 @@ mod tests {
                 rules: Vec::new(),
                 next: 0,
                 spawned: Vec::new(),
+                session: "run-1".into(),
             };
             for output in world.outputs.clone() {
                 let id = world.add(None, &output, false);
@@ -1140,6 +1260,10 @@ mod tests {
             }
         }
 
+        fn session(&self) -> anyhow::Result<String> {
+            Ok(self.world().session.clone())
+        }
+
         fn subscribe(
             &self,
             _events: &[&str],
@@ -1171,6 +1295,13 @@ mod tests {
         (client, fake, include)
     }
 
+    /// The rules in the include, whichever run wrote them.
+    fn rules_in(include: &Path) -> Rules {
+        parse_include(&fs::read_to_string(include).unwrap())
+            .unwrap()
+            .1
+    }
+
     fn argv(command: &str) -> Vec<String> {
         command.split(' ').map(str::to_owned).collect()
     }
@@ -1200,7 +1331,7 @@ mod tests {
             assert_eq!(world.focused().id, ws.id);
             assert_eq!(world.spawned, ["exec kitty --hold"]);
         }
-        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        let rules = rules_in(&include);
         assert_eq!(rules["dyn-a"].title.as_deref(), Some("Project"));
 
         // Focus elsewhere; switching back finds it and spawns nothing more.
@@ -1240,6 +1371,68 @@ mod tests {
             format!("{error:#}").contains("workspaces = \"dynamic\""),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn the_include_is_made_on_first_use() {
+        let (client, fake, include) = session("first-use");
+        fs::remove_dir_all(include.parent().unwrap()).unwrap();
+        assert!(client.list_workspaces().is_ok());
+        assert_eq!(client.cwd("dyn-", 'a').unwrap(), None);
+        switch(&client, "dyn-a", &[]).unwrap();
+        assert!(fake.world().named("dyn-a").is_some());
+        assert_eq!(rules_in(&include).len(), 1);
+    }
+
+    #[test]
+    fn rules_of_an_earlier_compositor_run_are_cleared() {
+        let (client, fake, include) = session("restart");
+        switch(&client, "dyn-a Old title", &[]).unwrap();
+        switch(&client, "dyn-b", &[]).unwrap();
+        // The compositor restarts and loads the include its last run left.
+        {
+            let mut world = fake.world();
+            *world = World::new(include.clone());
+            world.session = "run-2".into();
+            world.reload();
+            assert!(world.named("dyn-a").is_some());
+        }
+        // The old rules describe nothing of this run.
+        assert_eq!(client.rules().unwrap().len(), 0);
+        client.start_session().unwrap();
+        assert!(fake.world().named("dyn-a").is_none());
+        assert!(fake.world().named("dyn-b").is_none());
+        assert!(rules_in(&include).is_empty());
+
+        // So the key creates a workspace again, programs included.
+        assert!(switch(&client, "dyn-a", &[argv("kitty")]).unwrap());
+        assert_eq!(fake.world().spawned, ["exec kitty"]);
+        assert_eq!(rules_in(&include)["dyn-a"].title, None);
+        // A second start in the same run changes nothing.
+        client.start_session().unwrap();
+        assert!(fake.world().named("dyn-a").is_some());
+    }
+
+    #[test]
+    fn a_header_from_before_runs_were_recorded_is_adopted() {
+        let (client, fake, include) = session("legacy");
+        let legacy = format!(
+            "{HEADER}{}\n[[workspace]]\nname = \"dyn-b\"\noutput = \"OUT-1\"\n",
+            r#"{"dyn-b":{"output":"OUT-1","title":"Kept"}}"#
+        );
+        fs::write(&include, legacy).unwrap();
+        fake.world().reload();
+        client.start_session().unwrap();
+        assert!(fake.world().named("dyn-b").is_some());
+        let listed = client.list_workspaces().unwrap();
+        assert!(listed
+            .iter()
+            .any(|w| w.name.as_deref() == Some("dyn-b Kept")));
+
+        switch(&client, "dyn-a", &[]).unwrap();
+        let (owner, rules) = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        assert_eq!(owner.as_deref(), Some("run-1"));
+        assert_eq!(rules["dyn-b"].title.as_deref(), Some("Kept"));
     }
 
     #[test]
@@ -1309,7 +1502,7 @@ mod tests {
         // Creating another workspace reloads a changed include.
         switch(&client, "dyn-b", &[]).unwrap();
         assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
-        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        let rules = rules_in(&include);
         assert_eq!(rules["dyn-a"].output, "OUT-2");
     }
 
@@ -1320,7 +1513,7 @@ mod tests {
         fake.world().disconnect("OUT-1", "OUT-2");
         switch(&client, "dyn-b", &[]).unwrap();
         // The workspace returns to OUT-1 when it is plugged in again.
-        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        let rules = rules_in(&include);
         assert_eq!(rules["dyn-a"].output, "OUT-1");
         assert_eq!(rules["dyn-b"].output, "OUT-2");
         assert_eq!(fake.world().named("dyn-a").unwrap().output, "OUT-2");
@@ -1341,7 +1534,7 @@ mod tests {
         let pending = client.begin_delete("dyn-", 'a').unwrap();
         assert_eq!(pending.name, "dyn-a Project");
         assert!(fake.world().named("dyn-a").is_none());
-        let rules = parse_include(&fs::read_to_string(&include).unwrap()).unwrap();
+        let rules = rules_in(&include);
         assert!(rules.is_empty());
     }
 
@@ -1379,21 +1572,21 @@ mod tests {
                 cwd: None,
             },
         )]);
-        let contents = render(&rules).unwrap();
+        let contents = render("run-1", &rules).unwrap();
         let toml: toml::Value = toml::from_str(&contents).unwrap();
         assert_eq!(toml["workspace"][0]["name"].as_str(), Some("dyn-b"));
         assert_eq!(toml["workspace"][0]["output"].as_str(), Some("DP-2"));
-        assert_eq!(
-            parse_include(&contents).unwrap()["dyn-b"].title,
-            rules["dyn-b"].title
-        );
+        let (owner, parsed) = parse_include(&contents).unwrap();
+        assert_eq!(owner.as_deref(), Some("run-1"));
+        assert_eq!(parsed["dyn-b"].title, rules["dyn-b"].title);
         // Only the header counts, so an edited body still parses.
         assert!(parse_include(&format!("{contents}\n# external edit")).is_ok());
         assert!(parse_include("[[workspace]]\nname='user-owned'").is_err());
         assert!(parse_include(&format!("{HEADER}not json\n")).is_err());
-        assert!(parse_include(&render(&Rules::new()).unwrap())
-            .unwrap()
-            .is_empty());
+        let empty = render("run-1", &Rules::new()).unwrap();
+        assert!(parse_include(&empty).unwrap().1.is_empty());
+        // No `workspace = []`, which would wipe rules from other files.
+        assert_eq!(empty.lines().count(), 1);
     }
 
     #[test]
@@ -1406,15 +1599,15 @@ mod tests {
                 cwd: Some("/home/u/my proj".into()),
             },
         )]);
-        let contents = render(&rules).unwrap();
-        let parsed = parse_include(&contents).unwrap();
+        let contents = render("run-1", &rules).unwrap();
+        let (_, parsed) = parse_include(&contents).unwrap();
         assert_eq!(
             parsed["dyn-b"].cwd.as_deref(),
             Some("/home/u/my proj"),
             "{contents}"
         );
         // Rewriting what was read back is a no-op, so retitling keeps the path.
-        assert_eq!(render(&parsed).unwrap(), contents);
+        assert_eq!(render("run-1", &parsed).unwrap(), contents);
     }
 
     #[test]
@@ -1423,10 +1616,10 @@ mod tests {
             "{HEADER}{}\n[[workspace]]\nname = \"dyn-b\"\noutput = \"DP-2\"\n",
             r#"{"dyn-b":{"output":"DP-2","title":null}}"#
         );
-        let rules = parse_include(&old).unwrap();
+        let (owner, rules) = parse_include(&old).unwrap();
+        assert_eq!(owner, None);
         assert_eq!(rules["dyn-b"].cwd, None);
-        // Rewriting it is a no-op, so a reload keeps every rule valid.
-        assert_eq!(render(&rules).unwrap(), old);
+        assert_eq!(rules["dyn-b"].output, "DP-2");
     }
 
     #[test]
@@ -1439,8 +1632,9 @@ mod tests {
                 cwd: None,
             },
         )]);
-        let parsed = parse_include(&render(&rules).unwrap()).unwrap();
-        assert_eq!(parsed["dyn-b"].cwd, None);
+        let contents = render("run-1", &rules).unwrap();
+        assert!(!contents.contains("cwd"), "{contents}");
+        assert_eq!(parse_include(&contents).unwrap().1["dyn-b"].cwd, None);
     }
 
     #[test]

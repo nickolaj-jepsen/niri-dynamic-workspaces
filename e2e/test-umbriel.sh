@@ -27,10 +27,10 @@ fi
 run=$2
 export XDG_RUNTIME_DIR="$run" XDG_STATE_HOME="$run/state" XDG_CONFIG_HOME="$run/config"
 export WAYLAND_DISPLAY=wayland-0 UMBRIEL_SOCKET="$run/umbriel-wayland-0.sock"
-export NDW_UMBRIEL_INCLUDE="$run/generated/workspaces.toml" GSK_RENDERER=cairo
-unset WAYLAND_SOCKET NIRI_SOCKET DISPLAY
-mkdir "$run/generated"
-: > "$NDW_UMBRIEL_INCLUDE"
+export GSK_RENDERER=cairo
+unset WAYLAND_SOCKET NIRI_SOCKET DISPLAY NDW_UMBRIEL_INCLUDE
+# The app's default include; it makes the file itself on first use.
+include="$run/niri-dynamic-workspaces/umbriel.toml"
 
 cleanup() {
     local status=$?
@@ -54,7 +54,7 @@ show_cheatsheet = false
 [animation]
 enabled = false
 [include.optional]
-files = ["baseline.toml", "$NDW_UMBRIEL_INCLUDE"]
+files = ["baseline.toml", "$XDG_RUNTIME_DIR/niri-dynamic-workspaces/umbriel.toml"]
 CONFIG
 cat > "$run/baseline.toml" <<'CONFIG'
 [[workspace]]
@@ -99,7 +99,9 @@ layer_focused() {
 
 start
 baseline=$(workspaces -r '.[] | select(.name == "BASE").id')
+[[ ! -e $include ]]
 ndw switch a --template demo
+[[ -s $include ]]
 id=$(workspaces -r '.[] | select(.name == "dyn-a" and .focused).id')
 # The directory survives the program and is reported for the focused workspace
 # and by key; one created without it reports nothing.
@@ -164,22 +166,28 @@ umbriel output-destroy NDW-TEST
 ndw switch d
 workspaces 'any(.[]; .name == "dyn-d" and .focused and .output != "NDW-TEST" and .window_count == 1)'
 
-# A missing include registration rolls back the file, with no template launch.
-not_watched="$run/generated/not-watched.toml"
-: > "$not_watched"
-if NDW_UMBRIEL_INCLUDE="$not_watched" ndw switch z --template demo; then
+# NDW_UMBRIEL_INCLUDE names another file. Umbriel's config does not include
+# this one, so creation fails saying so, rolls the file back and launches nothing.
+not_watched="$run/not-watched.toml"
+if NDW_UMBRIEL_INCLUDE="$not_watched" ndw switch z --template demo 2> "$run/not-watched.err"; then
     echo "Creation without a registered include must fail" >&2
     exit 1
 fi
+grep -q 'does not include the file' "$run/not-watched.err"
 [[ ! -s $not_watched ]]
 workspaces 'all(.[]; .name != "dyn-z")'
 windows '[.[] | select(.title == "ndw-umbriel-e2e")] | length == 1'
 
-# A fresh compositor gets a fresh include, even while the old file exists.
+# A restarted compositor loads the include its last run left. The app's first
+# call clears those rules, so the keys create workspaces again, programs included.
 kill "$keyboard"; wait "$keyboard" || true; keyboard=
 kill "$server"; wait "$server"; server=
-export NDW_UMBRIEL_INCLUDE="$run/generated/new-session.toml"
-: > "$NDW_UMBRIEL_INCLUDE"
 start
+# dyn-d's rule names the destroyed NDW-TEST, so only dyn-b comes back.
+workspaces 'any(.[]; .name == "dyn-b")'
+if ndw cwd b >/dev/null 2>&1; then echo "A leftover workspace must have no cwd" >&2; exit 1; fi
 workspaces 'all(.[]; .name != "dyn-b" and .name != "dyn-d") and any(.[]; .name == "BASE")'
+ndw switch b --template demo
+until_true windows 'any(.[]; .title == "ndw-umbriel-e2e")'
+test "$(ndw cwd b)" = "$run/project dir"
 echo "Umbriel prototype passed"

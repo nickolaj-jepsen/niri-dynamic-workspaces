@@ -210,6 +210,9 @@ pub fn select(choice: Choice, app_id: &mut String) -> anyhow::Result<()> {
     let mut hash = DefaultHasher::new();
     client.socket().hash(&mut hash);
     let _ = write!(app_id, ".Umbriel{:x}", hash.finish());
+    if let Err(e) = client.start_session() {
+        eprintln!("warning: {e:#}");
+    }
     assert!(UMBRIEL.set(client).is_ok(), "compositor already selected");
     Ok(())
 }
