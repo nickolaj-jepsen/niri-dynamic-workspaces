@@ -16,6 +16,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - `on_create` and `on_delete` hooks get the recorded directory as `NDW_CWD`, empty when the workspace has none, so a hook can stop a project's containers when its workspace is deleted.
 - `switch KEY --ask` opens the overlay on the template form or picker a new workspace still needs, with any `--var` values filled in, so a keybind can open a template's form directly. An existing workspace is focused as before.
 - A desktop notification shows the error when a delete fails after the overlay has closed, or when `switch`, `delete` or `move-window KEY` fails without a terminal, as from a keybind.
+- A program of a new workspace that is not installed is named in a desktop notification and on stderr once it has had 15 s to open a window, instead of leaving the workspace empty without a reason.
 
 ### Changed
 

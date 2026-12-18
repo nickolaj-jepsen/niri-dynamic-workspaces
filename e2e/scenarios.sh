@@ -24,6 +24,7 @@ scenarios=(
     rename_keeps_the_workspace
     move_window_creates_and_follows
     programs_open_in_order
+    missing_program_is_named
     cwd_is_recorded_until_delete
     hooks_get_the_recorded_directory
     daemon_removes_empty_workspaces
@@ -115,6 +116,17 @@ programs = [
 ]
 CONFIG
     wm_app switch p && within 5 focused_key_is p && within 5 apps_are p "slow quick"
+}
+
+# Only after the wait for its window, and a program that merely opens none is not named.
+scenario_missing_program_is_named() {
+    local err
+    configure <<'CONFIG' || return 1
+[workspace.p]
+programs = ["no-such-program -x", "true"]
+CONFIG
+    err=$(wm_app switch p 2>&1 >/dev/null) && wm_has p || return 1
+    [[ $err == *"warning: 'no-such-program' opened no window on 'dyn-p' and was not found"* ]]
 }
 
 scenario_cwd_is_recorded_until_delete() {

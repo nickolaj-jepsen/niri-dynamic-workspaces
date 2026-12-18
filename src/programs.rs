@@ -1,5 +1,14 @@
 //! Programs and hooks, as every compositor launches them: which window
-//! belongs to which program, and the command that runs the hooks.
+//! belongs to which program, which program is not installed, and the command
+//! that runs the hooks.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::hash::Hash;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use crate::config::expand_tilde;
 
 fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
@@ -60,6 +69,77 @@ pub fn match_apps<'a, Id>(
         }
     }
     slots
+}
+
+/// Whether `program`, the first word of a command, names no executable, as far
+/// as this process can tell: the compositor that runs it may have another `PATH`.
+pub fn is_missing(program: &str) -> bool {
+    is_missing_from(program, std::env::var_os("PATH").as_deref())
+}
+
+fn is_missing_from(program: &str, path: Option<&OsStr>) -> bool {
+    let program = expand_tilde(program);
+    if program.contains('/') {
+        // Any other path depends on the compositor's working directory.
+        return program.starts_with('/') && !is_executable(Path::new(&program));
+    }
+    path.is_some_and(|path| {
+        !std::env::split_paths(path).any(|dir| is_executable(&dir.join(&program)))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// What opened on a new workspace while its programs were watched.
+pub struct Openings<Id> {
+    /// Indices of the commands that had a window.
+    opened: HashSet<usize>,
+    seen: HashSet<Id>,
+    claimed: HashSet<Id>,
+}
+
+impl<Id: Clone + Eq + Hash> Openings<Id> {
+    pub fn new() -> Self {
+        Self {
+            opened: HashSet::new(),
+            seen: HashSet::new(),
+            claimed: HashSet::new(),
+        }
+    }
+
+    /// Note one listing: the new `windows` on the workspace, and the window
+    /// [`match_apps`] gave each command.
+    pub fn note(&mut self, windows: impl Iterator<Item = Id>, slots: &[Option<Id>]) {
+        self.seen.extend(windows);
+        for (i, id) in slots.iter().enumerate() {
+            if let Some(id) = id {
+                self.opened.insert(i);
+                self.claimed.insert(id.clone());
+            }
+        }
+    }
+
+    /// The programs of `commands` that never had a window and are `missing`.
+    ///
+    /// None once a window appeared that matches no command: it may belong to
+    /// any of them.
+    pub fn missing(&self, commands: &[Vec<String>], missing: impl Fn(&str) -> bool) -> Vec<String> {
+        if !self.seen.is_subset(&self.claimed) {
+            return Vec::new();
+        }
+        let unopened = commands
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.opened.contains(i))
+            .filter_map(|(_, command)| command.first());
+        unopened
+            .filter(|program| missing(program))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Runs its arguments in order, each in its own `sh -c`, so a hook that
@@ -146,6 +226,55 @@ mod tests {
         ));
         assert!(!word_matches("", "/home/me/dev/"));
         assert!(!word_matches("org.mozilla.firefox", "--"));
+    }
+
+    #[test]
+    fn only_a_program_that_is_no_executable_is_missing() {
+        let dir = std::env::temp_dir().join(format!("ndw-is-missing-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        for (name, mode) in [("tool", 0o755), ("notes", 0o644)] {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([Path::new("/nonexistent"), &dir]).unwrap();
+        let missing = |program: &str| is_missing_from(program, Some(&path));
+        let in_dir = |name: &str| format!("{}/{name}", dir.display());
+
+        assert!(!missing("tool"));
+        assert!(!missing(&in_dir("tool")));
+        for program in ["tol", "notes", "subdir"] {
+            assert!(missing(program), "{program}");
+            assert!(missing(&in_dir(program)), "{program}");
+        }
+        // Where these lead is not known here.
+        assert!(!missing("./tol"));
+        assert!(!is_missing_from("tol", None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_program_is_named_unless_a_window_may_be_its_own() {
+        let commands = [
+            strings(&["foot"]),
+            strings(&["typo", "-x"]),
+            strings(&["tray"]),
+        ];
+        let missing = |openings: &Openings<u64>| openings.missing(&commands, |p| p == "typo");
+
+        let mut openings = Openings::new();
+        assert_eq!(missing(&openings), ["typo"]);
+        openings.note([1].into_iter(), &[Some(1), None, None]);
+        assert_eq!(missing(&openings), ["typo"]);
+        // Closed again, and a window no command claims.
+        openings.note([2].into_iter(), &[None, None, None]);
+        assert!(missing(&openings).is_empty());
+
+        // It was found after all, on another PATH.
+        let mut openings = Openings::new();
+        openings.note([1].into_iter(), &[None, Some(1), None]);
+        openings.note([].into_iter(), &[None, None, None]);
+        assert!(missing(&openings).is_empty());
     }
 
     #[test]

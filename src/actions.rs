@@ -9,8 +9,9 @@ use anyhow::Context as _;
 use gtk4::gio;
 use gtk4::prelude::*;
 
-use crate::backend::{self, Create};
+use crate::backend::{self, Background, Create};
 use crate::config::{self, ResolvedConfig, Select, Template, VariableType};
+use crate::notify;
 
 /// Template context passed to on-create hooks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -219,7 +220,7 @@ pub fn switch_workspace(
         cwd: request.cwd.as_deref(),
     })?;
     if let Some(job) = switched.background {
-        run_held(app, job);
+        run_held(app, job, request.ws_name.clone());
     }
     if switched.created {
         run_create_hooks(config, ch, request);
@@ -311,18 +312,32 @@ pub fn move_window(
 }
 
 /// Run `job` on a blocking thread, holding the application alive until it
-/// returns.
+/// returns, and report the programs it found missing on `ws_name`.
 ///
 /// The hold guard prevents two failure modes: without it, a non-daemon
 /// process exits when the overlay closes (killing the job mid-poll), and
 /// running it inline would block the daemon's main loop for as long as it
 /// polls.
-fn run_held(app: &gtk4::Application, job: Box<dyn FnOnce() + Send>) {
+fn run_held(app: &gtk4::Application, job: Background, ws_name: String) {
     let guard = app.hold();
     glib::spawn_future_local(async move {
-        let _ = gio::spawn_blocking(job).await;
+        let missing = gio::spawn_blocking(job).await.unwrap_or_default();
+        if !missing.is_empty() {
+            let message = missing_programs(&missing, &ws_name);
+            eprintln!("warning: {message}");
+            notify::send("Program not found", &message).await;
+        }
         drop(guard);
     });
+}
+
+fn missing_programs(missing: &[String], ws_name: &str) -> String {
+    let names: Vec<String> = missing.iter().map(|name| format!("'{name}'")).collect();
+    format!(
+        "{} opened no window on '{ws_name}' and {} not found",
+        names.join(", "),
+        if missing.len() == 1 { "was" } else { "were" }
+    )
 }
 
 #[cfg(test)]
@@ -575,6 +590,22 @@ type = "text"
         let req = request('y', None, &[("topic", "groceries")], Some("Shop")).unwrap();
         assert_eq!(req.ws_name, "dyn-y Shop");
         assert_eq!(req.hook_info.variables["topic"], "groceries");
+    }
+
+    #[test]
+    fn missing_programs_are_named() {
+        let message = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+            missing_programs(&names, "dyn-w Notes")
+        };
+        assert_eq!(
+            message(&["typo"]),
+            "'typo' opened no window on 'dyn-w Notes' and was not found"
+        );
+        assert_eq!(
+            message(&["a", "b"]),
+            "'a', 'b' opened no window on 'dyn-w Notes' and were not found"
+        );
     }
 
     fn question(

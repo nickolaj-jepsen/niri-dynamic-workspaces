@@ -93,6 +93,8 @@ directories, just as it starts without workspace titles.
 - When a new workspace starts two or more programs, their columns are put in
   list order as on Niri, for up to 15 seconds and only while you are on the
   workspace. Only the `scrolling` layout is ordered.
+- A program that is not installed is reported as on Niri, after the same 15
+  seconds. Without a daemon, `switch` keeps running until then.
 - Umbriel's move actions name no window, so the app focuses the window it
   checked right before moving it. The overlay rejects the move if another
   window has been focused since it opened.

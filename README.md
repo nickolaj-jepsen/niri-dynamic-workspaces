@@ -169,6 +169,11 @@ count, so a window of the same app that you open elsewhere before the
 program's own can be taken for it. A window that matches no program keeps
 niri's placement.
 
+A program that has no window after those 15 seconds and whose command is not
+installed is named in a desktop notification and on stderr. Nothing is reported
+when only one of the two holds, or when some other window opened on the
+workspace, which may be the program's own.
+
 #### Static workspace mappings
 
 If you have fixed named workspaces in your niri config (e.g. `workspace "01"`
@@ -629,8 +634,9 @@ stderr, which for the Home Manager service is
 
 A failure that would otherwise go unseen is also shown as a desktop
 notification, if a notification daemon is running: a delete that fails after
-the overlay has closed, and a `switch`, `delete` or `move-window KEY` that fails
-when run from a keybind.
+the overlay has closed, a `switch`, `delete` or `move-window KEY` that fails
+when run from a keybind, and a new workspace's program that is not installed
+(see [Program windows](#program-windows)).
 
 ## Development
 

@@ -18,13 +18,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{
-    Backend, Create, OverlayEvent, PendingDelete, Scratchpad, Switched, Window, Workspace,
-    WorkspaceSelector,
+    Backend, Background, Create, OverlayEvent, PendingDelete, Scratchpad, Switched, Window,
+    Workspace, WorkspaceSelector,
 };
 use crate::cleanup::{self, wait_until_closed, CleanupConfig, Removable, Spares, CLOSE_TIMEOUT};
 use crate::config::{expand_tilde, parse_dynamic_name, workspace_name, workspace_name_with_title};
 use crate::events::{self, Stream};
-use crate::programs::match_apps;
+use crate::programs::{self, match_apps, Openings};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER: &str = "# niri-dynamic-workspaces: ";
@@ -188,7 +188,8 @@ struct NativeWindow {
 }
 
 /// Puts the columns of a new workspace's programs in command order, which
-/// Umbriel leaves in the order their windows opened.
+/// Umbriel leaves in the order their windows opened, and finds the programs
+/// that are not installed.
 struct ColumnOrder {
     transport: Arc<dyn Transport>,
     /// The native id of the workspace.
@@ -200,34 +201,45 @@ struct ColumnOrder {
 
 impl ColumnOrder {
     /// Order the columns each time the workspace's windows settle, until there
-    /// is one per program or their time to open is up. Best effort: the
+    /// is one per program or their time to open is up; returns the programs
+    /// that opened none because they are not installed. Best effort: the
     /// overlay is closed by now, so problems go to stderr.
-    fn run(&self) {
-        if let Err(e) = self.watch() {
-            eprintln!("warning: failed to order program windows: {e:#}");
+    fn run(&self) -> Vec<String> {
+        match self.watch() {
+            Ok(openings) => openings.missing(&self.commands, programs::is_missing),
+            Err(e) => {
+                eprintln!("warning: failed to order program windows: {e:#}");
+                Vec::new()
+            }
         }
     }
 
-    fn watch(&self) -> anyhow::Result<()> {
+    fn watch(&self) -> anyhow::Result<Openings<String>> {
         let deadline = Instant::now() + self.timing.open;
         let mut seen = HashSet::new();
         let mut changed = Some(Instant::now());
+        let mut openings = Openings::new();
         while Instant::now() < deadline {
             let windows = self.windows()?;
+            let apps = windows.iter().map(|w| (w.id.clone(), w.app_id.as_str()));
+            let slots = match_apps(&self.commands, apps);
+            openings.note(windows.iter().map(|w| w.id.clone()), &slots);
             let ids: HashSet<String> = windows.iter().map(|w| w.id.clone()).collect();
             if ids != seen {
                 seen = ids;
                 changed = Some(Instant::now());
             } else if changed.is_some_and(|at| at.elapsed() >= self.timing.stable) {
                 changed = None;
-                self.arrange(&windows)?;
+                if self.commands.len() >= 2 {
+                    self.arrange(&windows)?;
+                }
                 if windows.len() >= self.commands.len() {
                     break;
                 }
             }
             thread::sleep(self.timing.poll);
         }
-        Ok(())
+        Ok(openings)
     }
 
     fn windows(&self) -> anyhow::Result<Vec<NativeWindow>> {
@@ -1305,14 +1317,15 @@ impl Backend for Client {
             for command in &commands {
                 self.spawn(command)?;
             }
-            if commands.len() >= 2 {
+            let any_missing = commands.iter().any(|c| programs::is_missing(&c[0]));
+            if commands.len() >= 2 || any_missing {
                 let order = ColumnOrder {
                     transport: self.transport.clone(),
                     workspace: ws.id,
                     commands,
                     timing: self.timing,
                 };
-                background = Some(Box::new(move || order.run()) as Box<dyn FnOnce() + Send>);
+                background = Some(Box::new(move || order.run()) as Background);
             }
         }
         Ok(Switched {
@@ -2198,6 +2211,30 @@ mod tests {
             fake.world().open_app("dyn-a", "zed");
         });
         assert_eq!(columns, ["zed", "kitty"]);
+    }
+
+    #[test]
+    fn a_program_that_is_not_installed_is_named() {
+        let (client, fake, _) = session("missing");
+        let run = |ws_name: &str, program: &str| {
+            let commands = [argv(program)];
+            let create = Create {
+                prefix: "dyn-",
+                ch: ws_name.chars().last().unwrap(),
+                ws_name,
+                commands: &commands,
+                cwd: None,
+            };
+            client.switch_workspace(&create).unwrap().background
+        };
+        // One installed program leaves nothing to do.
+        assert!(run("dyn-a", "/bin/sh").is_none());
+        let watch = run("dyn-b", "/nonexistent/typo -x").unwrap();
+        assert_eq!(watch(), ["/nonexistent/typo"]);
+        // Some window opened, so it may have been found after all.
+        let watch = run("dyn-c", "/nonexistent/typo").unwrap();
+        fake.world().open_app("dyn-c", "zed");
+        assert!(watch().is_empty());
     }
 
     #[test]

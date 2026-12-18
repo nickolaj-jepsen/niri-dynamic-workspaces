@@ -105,12 +105,16 @@ pub struct Create<'a> {
     pub cwd: Option<&'a str>,
 }
 
+/// Blocking work; returns the programs that opened no window because they are
+/// not installed.
+pub type Background = Box<dyn FnOnce() -> Vec<String> + Send>;
+
 pub struct Switched {
     /// Whether the workspace was created rather than merely focused.
     pub created: bool,
-    /// Blocking work left over, to run off the main thread while the
-    /// application is held: arranging the new programs' windows.
-    pub background: Option<Box<dyn FnOnce() + Send>>,
+    /// Work left over, to run off the main thread while the application is
+    /// held: watching for the new programs' windows and arranging them.
+    pub background: Option<Background>,
 }
 
 /// A workspace whose windows were asked to close, for
@@ -343,7 +347,7 @@ impl Backend for Niri {
         Ok(Switched {
             created: created.is_some(),
             background: placement.map(|programs| {
-                Box::new(move || niri::place_spawned_windows(&programs)) as Box<dyn FnOnce() + Send>
+                Box::new(move || niri::place_spawned_windows(&programs)) as Background
             }),
         })
     }

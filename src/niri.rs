@@ -12,7 +12,7 @@ use niri_ipc::{Action, Event, Request, Response, Window, Workspace, WorkspaceRef
 use crate::backend::{OverlayEvent, PendingDelete, WorkspaceSelector};
 use crate::cleanup::{self, wait_until_closed, Removable, Spares, CLOSE_TIMEOUT};
 use crate::events::{self, Stream};
-use crate::programs::match_apps;
+use crate::programs::{self, match_apps, Openings};
 
 /// Transport for niri IPC requests.
 ///
@@ -327,11 +327,16 @@ const STABLE_POLLS: u32 = 3;
 /// without focus; with two or more programs, the columns are then put in
 /// command order unless the user has left the workspace.
 ///
-/// Blocks until every program has a window, for up to 15 s. Best-effort:
+/// Blocks until every program has a window, for up to 15 s, and returns the
+/// programs that opened none because they are not installed. Best-effort:
 /// logs errors to stderr since the overlay is already closed.
-pub fn place_spawned_windows(programs: &SpawnedPrograms) {
-    if let Err(e) = place_windows_impl(&mut SocketClient, programs, &PLACEMENT_TIMING) {
-        eprintln!("warning: failed to place program windows: {e}");
+pub fn place_spawned_windows(programs: &SpawnedPrograms) -> Vec<String> {
+    match place_windows_impl(&mut SocketClient, programs, &PLACEMENT_TIMING) {
+        Ok(openings) => openings.missing(&programs.commands, programs::is_missing),
+        Err(e) => {
+            eprintln!("warning: failed to place program windows: {e}");
+            Vec::new()
+        }
     }
 }
 
@@ -345,7 +350,7 @@ fn place_windows_impl(
     client: &mut impl NiriClient,
     programs: &SpawnedPrograms,
     timing: &PlacementTiming,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Openings<u64>> {
     let mut watch = Watch::new(programs);
     let windows = watch.appeared_windows(client, timing)?;
     if programs.commands.len() >= 2 {
@@ -356,7 +361,7 @@ fn place_windows_impl(
         thread::sleep(timing.poll_interval);
         watch.poll(client)?;
     }
-    Ok(())
+    Ok(watch.openings)
 }
 
 /// Put the columns of `windows`, those on the programs' workspace, in
@@ -392,6 +397,7 @@ struct Watch<'a> {
     placed: HashSet<u64>,
     /// Whether every program had a window at the last listing.
     all_claimed: bool,
+    openings: Openings<u64>,
 }
 
 impl<'a> Watch<'a> {
@@ -401,6 +407,7 @@ impl<'a> Watch<'a> {
             polls: 0,
             placed: HashSet::new(),
             all_claimed: false,
+            openings: Openings::new(),
         }
     }
 
@@ -424,6 +431,8 @@ impl<'a> Watch<'a> {
         candidates.sort_by_key(|w| !(w.workspace_id == Some(ws_id) || self.placed.contains(&w.id)));
         let slots = match_windows(&self.programs.commands, &candidates);
         self.all_claimed = slots.iter().all(Option::is_some);
+        let in_place = new_workspace_windows(&candidates, ws_id).map(|w| w.id);
+        self.openings.note(in_place, &slots);
 
         for window in candidates.iter().filter(|w| slots.contains(&Some(w.id))) {
             if !self.placed.insert(window.id) || window.workspace_id == Some(ws_id) {
@@ -1609,6 +1618,26 @@ mod tests {
             "{:?}",
             client.sent
         );
+    }
+
+    /// The programs of `argvs` named as missing, when none is installed, after
+    /// placement saw only `windows`.
+    fn missing_after(argvs: &[&[&str]], windows: &[Window]) -> Vec<String> {
+        let programs = spawned(argvs, &[1]);
+        let listing = Response::Windows(windows.to_vec());
+        let mut client = MockClient::new(repeat(&listing, 8).collect());
+        let openings = place_windows_impl(&mut client, &programs, &WATCH_TIMING).unwrap();
+        openings.missing(&programs.commands, |_| true)
+    }
+
+    #[test]
+    fn placement_names_a_missing_program() {
+        // Open before the spawn, or on another workspace: not the program's.
+        let others = [test_window(1, 2, "foot"), test_window(12, 1, "firefox")];
+        assert_eq!(missing_after(&[&["typo", "-x"]], &others), ["typo"]);
+        // It may be what `typo` starts.
+        assert!(missing_after(&[&["typo"]], &[test_window(12, 2, "firefox")]).is_empty());
+        assert!(missing_after(&[&["foot"]], &[test_window(12, 2, "foot")]).is_empty());
     }
 
     #[test]

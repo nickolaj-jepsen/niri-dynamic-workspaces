@@ -261,6 +261,16 @@ EOF
     ((ok == 0)) && focused_is dyn-b && [[ $(windows_on dyn-c) == 2 ]]
 }
 
+# What it prints is the missing_program_is_named scenario. From a terminal too: the overlay creates
+# most workspaces, and it has closed by now.
+test_missing_program_notifies() {
+    add_config <<'EOF' || return 1
+[workspace.e]
+programs = ["no-such-program -x"]
+EOF
+    "$h" app switch e && until_true notified "'no-such-program' opened no window on 'dyn-e'"
+}
+
 # A slow program's window that maps where the user went moves to its workspace, leaving focus
 # there and the user's own foot, open before the spawn, in place.
 test_slow_program_follows_its_workspace() {
@@ -1040,6 +1050,7 @@ tests=(
     delete_hook_gets_full_name
     reorder_leaves_focus_alone
     slow_program_follows_its_workspace
+    missing_program_notifies
     invalid_key_fails_in_caller
     missing_workspace_reports_to_caller
     rename_sets_and_clears_title
