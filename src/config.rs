@@ -16,7 +16,7 @@ struct Config {
     general: GeneralConfig,
     keybinds: KeybindsConfig,
     hooks: HooksConfig,
-    workspace: HashMap<String, WorkspaceEntry>,
+    workspace: IndexMap<String, WorkspaceEntry>,
     /// In declaration order, which sets the picker order and automatic keys.
     template: IndexMap<String, TemplateEntry>,
 }
@@ -677,6 +677,7 @@ impl Config {
                 ));
                 continue;
             };
+            let name = entry.name.filter(|n| !n.is_empty());
             match entry.static_workspace {
                 Some(target) if target.is_empty() => {
                     warnings.push(format!("[workspace.{key}]: 'static' is empty, ignoring"));
@@ -711,7 +712,7 @@ impl Config {
                         ));
                     }
                     static_workspaces.insert(ch, target);
-                    if let Some(name) = entry.name.filter(|n| !n.is_empty()) {
+                    if let Some(name) = name {
                         workspace_names.insert(ch, name);
                     }
                     continue;
@@ -736,7 +737,7 @@ impl Config {
                         }
                     }
                     scratchpads.insert(ch, pad);
-                    if let Some(name) = entry.name.filter(|n| !n.is_empty()) {
+                    if let Some(name) = name {
                         workspace_names.insert(ch, name);
                     }
                     continue;
@@ -751,7 +752,7 @@ impl Config {
                 );
                 workspace_programs.insert(ch, entry.programs);
             }
-            if let Some(name) = entry.name {
+            if let Some(name) = name {
                 workspace_names.insert(ch, name);
             }
             match entry.template {
@@ -866,14 +867,13 @@ impl Config {
 
             // Warn about unreferenced variables and undefined references
             let declared_names: HashSet<&str> = variables.iter().map(|v| v.name.as_str()).collect();
-            let mut referenced_names: HashSet<String> = HashSet::new();
-            for prog in &entry.programs {
-                for r in extract_variable_references(prog) {
-                    referenced_names.insert(r);
-                }
-            }
-            for r in &referenced_names {
-                if !declared_names.contains(r.as_str()) {
+            let mut undefined: HashSet<String> = HashSet::new();
+            for r in entry
+                .programs
+                .iter()
+                .flat_map(|p| extract_variable_references(p))
+            {
+                if !declared_names.contains(r.as_str()) && undefined.insert(r.clone()) {
                     warnings.push(format!(
                         "template '{name}': program references undefined variable '{{{{{r}}}}}'"
                     ));
@@ -1890,7 +1890,7 @@ mod tests {
 
     #[test]
     fn resolve_invalid_workspace_keys_produce_warnings() {
-        let mut workspace = HashMap::new();
+        let mut workspace = IndexMap::new();
         workspace.insert(
             "ab".to_string(),
             WorkspaceEntry {
@@ -1928,7 +1928,7 @@ mod tests {
 
     #[test]
     fn resolve_workspace_with_name_and_programs() {
-        let mut workspace = HashMap::new();
+        let mut workspace = IndexMap::new();
         workspace.insert(
             "a".to_string(),
             WorkspaceEntry {
@@ -2497,7 +2497,7 @@ layout = "dvorak"
                 m
             },
             workspace: {
-                let mut m = HashMap::new();
+                let mut m = IndexMap::new();
                 m.insert(
                     "a".to_string(),
                     WorkspaceEntry {
@@ -4486,6 +4486,40 @@ name = "Project"
         let (resolved, warnings) = config.resolve();
         assert!(warnings.is_empty());
         assert_eq!(builtin_name(&resolved.theme), Some("dark"));
+    }
+
+    #[test]
+    fn warnings_follow_file_order() {
+        let (_, warnings) = resolve_toml(
+            r#"
+            [workspace.CC]
+            [workspace.AA]
+            [workspace.BB]
+            [template.t]
+            programs = ["x {{zeta}} {{alpha}}", "y {{mid}} {{zeta}}"]
+            "#,
+        );
+        let named: Vec<&str> = warnings
+            .iter()
+            .filter_map(|w| {
+                ["'CC'", "'AA'", "'BB'", "{{zeta}}", "{{alpha}}", "{{mid}}"]
+                    .into_iter()
+                    .find(|n| w.contains(n))
+            })
+            .collect();
+        assert_eq!(
+            named,
+            ["'CC'", "'AA'", "'BB'", "{{zeta}}", "{{alpha}}", "{{mid}}"]
+        );
+    }
+
+    #[test]
+    fn empty_workspace_name_is_unset() {
+        let (config, warnings) = resolve_toml(
+            "[workspace.a]\nname = \"\"\n[workspace.b]\nname = \"\"\nstatic = \"web\"\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(config.workspace_names.is_empty());
     }
 
     // --- expand_tilde ---

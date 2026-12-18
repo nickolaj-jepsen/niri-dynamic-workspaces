@@ -23,6 +23,8 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 
 - A key bound to a template with `[workspace.KEY].template` shows the template's title on its card before the workspace exists, instead of looking unconfigured.
 - A `dir` variable whose `dirs` hold no directories expands `~/` in the typed path and refuses one that is not an existing absolute directory, instead of passing the text to the programs as typed.
+- An empty `name` in a `[workspace.KEY]` table counts as unset instead of hiding the workspace's title on its card.
+- Config problems are listed in the order of the file instead of a random one.
 
 ## [0.13.0] - 2026-09-23
 
