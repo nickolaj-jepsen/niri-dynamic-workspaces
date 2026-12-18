@@ -13,6 +13,10 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - Templates take an optional `cwd = "{{path}}"`, a local working directory recorded with the workspace when it is created.
 - `cwd [KEY]` prints the recorded directory of the focused workspace (or of `KEY`) for a hotkey to reuse. It opens no overlay, changes no focus, and exits non-zero with no output when the workspace has none, so callers can fall back.
 
+### Changed
+
+- The template picker no longer lists templates bound to a key with `[workspace.KEY].template`. With none left to offer, a key creates an empty workspace at once. `switch KEY --template NAME` still takes every template.
+
 ### Fixed
 
 - A key bound to a template with `[workspace.KEY].template` shows the template's title on its card before the workspace exists, instead of looking unconfigured.

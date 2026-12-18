@@ -352,12 +352,22 @@ impl ResolvedConfig {
 
     /// Whether the template picker should be shown for a given workspace key.
     ///
-    /// Returns `true` when templates are configured and the key has neither
+    /// Returns `true` when the picker has templates to offer and the key has neither
     /// per-workspace programs nor a template of its own, which bypass the picker.
     pub fn should_show_templates(&self, ch: char) -> bool {
-        !self.templates.is_empty()
+        self.picker_templates().next().is_some()
             && !self.workspace_programs.contains_key(&ch)
             && !self.workspace_templates.contains_key(&ch)
+    }
+
+    /// The templates the picker offers: those no key is bound to.
+    pub fn picker_templates(&self) -> impl Iterator<Item = &Template> {
+        self.templates.iter().filter(|t| {
+            !self
+                .workspace_templates
+                .values()
+                .any(|name| *name == t.name)
+        })
     }
 
     /// The template `[workspace.<ch>]` creates its workspace from.
@@ -904,16 +914,6 @@ impl Config {
             });
         }
 
-        // Auto-assign shortcut keys to templates without an explicit key.
-        // Start from '2' — '1' is reserved for the "Empty" option in the picker.
-        let auto_candidates = ('2'..='9').chain('a'..='z');
-        let mut auto_iter = auto_candidates.filter(|ch| !used_hotkeys.contains(ch));
-        for tmpl in &mut templates {
-            if tmpl.key.is_none() {
-                tmpl.key = auto_iter.next();
-            }
-        }
-
         // A template skipped above for its empty programs counts as unknown.
         let mut workspace_templates = HashMap::new();
         for (ch, key, template) in bindings {
@@ -929,6 +929,17 @@ impl Config {
                 ));
             }
             workspace_templates.insert(ch, template);
+        }
+
+        // Auto-assign shortcut keys to the picker's templates without an explicit key.
+        // Start from '2' — '1' is reserved for the "Empty" option in the picker.
+        let bound: HashSet<&String> = workspace_templates.values().collect();
+        let auto_candidates = ('2'..='9').chain('a'..='z');
+        let mut auto_iter = auto_candidates.filter(|ch| !used_hotkeys.contains(ch));
+        for tmpl in templates.iter_mut().filter(|t| !bound.contains(&t.name)) {
+            if tmpl.key.is_none() {
+                tmpl.key = auto_iter.next();
+            }
         }
 
         let resolved = ResolvedConfig {
@@ -1937,7 +1948,27 @@ mod tests {
         assert_eq!(resolved.template_for('d').unwrap().name, "dev");
         assert!(resolved.template_for('a').is_none());
         assert!(!resolved.should_show_templates('d'));
-        assert!(resolved.should_show_templates('a'));
+    }
+
+    #[test]
+    fn a_bound_template_leaves_the_picker() {
+        let mut toml = String::from(
+            "[workspace.n]\ntemplate = \"bound\"\n\
+             [template.bound]\nprograms = [\"a\"]\n",
+        );
+        let config = parse_config(&toml, Path::new("c.toml"));
+        assert!(config.template_for('n').is_some());
+        // Nothing to choose but Empty, so other keys create at once.
+        assert!(!config.should_show_templates('x'));
+
+        toml.push_str("[template.free]\nprograms = [\"b\"]\n");
+        let config = parse_config(&toml, Path::new("c.toml"));
+        assert!(config.should_show_templates('x'));
+        let offered: Vec<_> = config
+            .picker_templates()
+            .map(|t| (t.name.as_str(), t.key))
+            .collect();
+        assert_eq!(offered, [("free", Some('2'))]);
     }
 
     #[test]
