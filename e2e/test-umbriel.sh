@@ -59,7 +59,7 @@ CONFIG
 cat > "$run/baseline.toml" <<'CONFIG'
 [[workspace]]
 name = "BASE"
-output = "HEADLESS-1"
+home_output = "HEADLESS-1"
 CONFIG
 cat > "$run/ndw.toml" <<CONFIG
 [template.demo]
@@ -134,11 +134,11 @@ ndw delete a
 # One key across monitors. The existing workspace stays on its own output.
 home_output=$(workspaces -r '.[] | select(.name == "dyn-b").output')
 other_output=$(workspaces -r --arg home "$home_output" '[.[] | .output | select(. != $home)] | first')
-umbriel msg workspace-switch 1 --output "$other_output"
+umbriel msg workspace-switch --index 1 --output "$other_output"
 ndw switch b
 workspaces --arg home "$home_output" 'any(.[]; .name == "dyn-b" and .focused and .output == $home)'
 # --here pulls it over instead, window included, and it stays when the include next changes.
-umbriel msg workspace-switch 1 --output "$other_output"
+umbriel msg workspace-switch --index 1 --output "$other_output"
 ndw switch b --here
 workspaces --arg other "$other_output" 'any(.[]; .name == "dyn-b" and .focused and .output == $other and .window_count == 1)'
 ndw switch h
@@ -167,7 +167,7 @@ ndw delete e
 # Disconnect the output holding a populated managed workspace. The surviving
 # window and workspace should still be reachable by key on the other output.
 umbriel output-create NDW-TEST 1280x720 >/dev/null
-umbriel msg workspace-switch 1 --output NDW-TEST
+umbriel msg workspace-switch --index 1 --output NDW-TEST
 ndw switch d
 virtual_id=$(workspaces -r '.[] | select(.name == "dyn-d" and .output == "NDW-TEST").id')
 ndw switch b

@@ -156,6 +156,19 @@ struct NativeWorkspace {
     active: bool,
     urgent: bool,
     focused_window: String,
+    window_count: usize,
+    /// Kept while empty and inactive, as one with a rule is.
+    persistent: bool,
+    /// The last active workspace of its output before the current one.
+    previous: bool,
+}
+
+impl NativeWorkspace {
+    /// Whether only a launch that has opened no window yet holds this retired
+    /// workspace: Umbriel removes it when the launch expires, about 30 s in.
+    fn lingers(&self) -> bool {
+        self.named && !self.persistent && !self.active && self.window_count == 0
+    }
 }
 
 #[derive(Deserialize)]
@@ -168,7 +181,7 @@ struct NativeWindow {
 #[derive(Clone, Deserialize, Serialize)]
 struct Rule {
     name: String,
-    output: String,
+    home_output: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -209,7 +222,7 @@ fn render(session: &str, rules: &Rules) -> anyhow::Result<String> {
         .iter()
         .map(|(name, entry)| Rule {
             name: name.clone(),
-            output: entry.output.clone(),
+            home_output: entry.output.clone(),
         })
         .collect();
     let header = format!(
@@ -357,7 +370,9 @@ impl Client {
     }
 
     fn workspaces(&self) -> anyhow::Result<Vec<NativeWorkspace>> {
-        self.request(&json!({"cmd":"workspaces"}))
+        let mut workspaces: Vec<NativeWorkspace> = self.request(&json!({"cmd":"workspaces"}))?;
+        workspaces.retain(|w| !w.lingers());
+        Ok(workspaces)
     }
 
     /// The handle the overlay and the spares know workspace `ws` by.
@@ -382,14 +397,22 @@ impl Client {
     }
 
     fn workspace_action(&self, action: &str, ws: &NativeWorkspace) -> anyhow::Result<()> {
-        let selector = if ws.named {
-            json!(ws.name)
+        if ws.named {
+            self.act(&json!({"cmd":"action", "action":action, "workspace":ws.name}))
         } else {
-            json!(ws.index)
-        };
-        self.act(
-            &json!({"cmd":"action", "action":action, "workspace":selector, "output":ws.output}),
-        )
+            self.act(
+                &json!({"cmd":"action", "action":action, "workspace":ws.index, "output":ws.output}),
+            )
+        }
+    }
+
+    fn move_to_output(&self, name: &str, output: &str) -> anyhow::Result<()> {
+        self.act(&json!({
+            "cmd": "action",
+            "action": "workspace-move-to-output",
+            "destination": output,
+            "workspace": name,
+        }))
     }
 
     fn focused_window(&self, expected: Option<u64>) -> anyhow::Result<NativeWindow> {
@@ -449,10 +472,12 @@ impl Client {
             replace(path, &old)?;
             self.action("config-reload")?;
             // Best effort: a name also declared elsewhere stays.
-            let _ = self.wait_for(|| {
-                let live = self.workspaces()?;
-                let gone = !live.iter().any(|w| w.named && stale.contains_key(&w.name));
-                Ok(gone.then_some(()))
+            let _ = self.leave(|name| stale.contains_key(name)).and_then(|()| {
+                self.wait_for(|| {
+                    let live = self.workspaces()?;
+                    let gone = !live.iter().any(|w| w.named && stale.contains_key(&w.name));
+                    Ok(gone.then_some(()))
+                })
             });
         }
         Ok(Opened {
@@ -622,8 +647,13 @@ impl Client {
         let ws = self.apply(&include, &rules, || {
             let ws = self
                 .wait_for(|| {
-                    find_named(&self.workspaces()?, &name)
-                        .map(|ws| ws.filter(|w| w.output == output))
+                    let ws = find_named(&self.workspaces()?, &name)?;
+                    // A lingering workspace the rule revived stays where it was.
+                    if ws.as_ref().is_some_and(|w| w.output != output) {
+                        self.move_to_output(&name, &output)?;
+                        return Ok(None);
+                    }
+                    Ok(ws)
                 })
                 .map_err(|_| {
                     let reason = self
@@ -680,12 +710,36 @@ impl Client {
             .collect())
     }
 
+    /// Switch each output away from an empty workspace whose name is in
+    /// `undeclared`: Umbriel keeps one that lost its rule while it is shown.
+    /// Focus stays on its output.
+    fn leave(&self, undeclared: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+        let live = self.workspaces()?;
+        let leaving = |w: &NativeWorkspace| w.named && w.window_count == 0 && undeclared(&w.name);
+        let mut left = false;
+        for ws in live.iter().filter(|w| w.active && leaving(w)) {
+            let next = live
+                .iter()
+                .filter(|w| w.output == ws.output && w.id != ws.id && !leaving(w))
+                .min_by_key(|w| (!w.previous, w.index.abs_diff(ws.index)));
+            if let Some(next) = next {
+                self.workspace_action("workspace-switch", next)?;
+                left = true;
+            }
+        }
+        // Switching on another output took the focus there.
+        match live.iter().find(|w| w.focused && !leaving(w)) {
+            Some(focused) if left => self.workspace_action("workspace-switch", focused),
+            _ => Ok(()),
+        }
+    }
+
     /// Drop the rule of the workspace for `ch`, which must be empty, and wait
     /// for Umbriel to remove it. Returns its full name, title included, or
     /// `None` when it has no rule (any more).
     ///
-    /// Umbriel keeps a workspace that loses its rule while it has windows, as
-    /// an unnamed one, so emptiness is checked under the include's lock.
+    /// Umbriel keeps a workspace that loses its rule while it has windows, so
+    /// emptiness is checked under the include's lock.
     fn retire(&self, prefix: &str, ch: char) -> anyhow::Result<Option<String>> {
         let include = self.open()?;
         let name = workspace_name(prefix, ch);
@@ -700,10 +754,18 @@ impl Client {
             ensure!(open == 0, "'{name}' has {open} window(s); it stays");
         }
         self.apply(&include, &rules, || {
+            // Left only once the rule is gone, so a failed delete moves nobody.
             self.wait_for(|| {
-                Ok(find_named(&self.workspaces()?, &name)?
-                    .is_none()
-                    .then_some(()))
+                let ws = find_named(&self.workspaces()?, &name)?;
+                Ok(ws.is_none_or(|w| !w.persistent).then_some(()))
+            })
+            .and_then(|()| self.leave(|undeclared| undeclared == name))
+            .and_then(|()| {
+                self.wait_for(|| {
+                    Ok(find_named(&self.workspaces()?, &name)?
+                        .is_none()
+                        .then_some(()))
+                })
             })
             .map_err(|_| {
                 let reason = self
@@ -971,13 +1033,7 @@ impl Backend for Client {
         if ws.output == *target {
             return Ok(());
         }
-        self.act(&json!({
-            "cmd": "action",
-            "action": "workspace-move-to-output",
-            "destination": target,
-            "workspace": name,
-            "output": ws.output,
-        }))?;
+        self.move_to_output(&name, target)?;
         self.wait_for(|| {
             Ok(find_named(&self.workspaces()?, &name)?
                 .filter(|w| w.output == *target)
@@ -1176,6 +1232,10 @@ mod tests {
         poll: Duration::from_millis(2),
     };
 
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "independent workspace states"
+    )]
     struct FakeWorkspace {
         id: String,
         name: String,
@@ -1184,6 +1244,9 @@ mod tests {
         windows: Vec<String>,
         /// Named by a rule of the include, so a reload without it retires it.
         declared: bool,
+        persistent: bool,
+        /// A program spawned here has opened no window yet.
+        reserved: bool,
     }
 
     /// A scripted Umbriel: two outputs with one workspace each, an include it
@@ -1200,6 +1263,8 @@ mod tests {
         workspaces: Vec<FakeWorkspace>,
         /// The active workspace's id per output.
         active: BTreeMap<String, String>,
+        /// The id each output showed before its active one.
+        previous: BTreeMap<String, String>,
         focused_output: String,
         /// The rules the last reload applied.
         rules: Vec<(String, String)>,
@@ -1221,6 +1286,7 @@ mod tests {
                 outputs: vec!["OUT-1".into(), "OUT-2".into()],
                 workspaces: Vec::new(),
                 active: BTreeMap::new(),
+                previous: BTreeMap::new(),
                 focused_output: "OUT-1".into(),
                 rules: Vec::new(),
                 next: 0,
@@ -1245,6 +1311,8 @@ mod tests {
                 output: output.to_owned(),
                 windows: Vec::new(),
                 declared,
+                persistent: name.is_some(),
+                reserved: false,
             });
             id
         }
@@ -1326,6 +1394,8 @@ mod tests {
                         "urgent": false,
                         "focused_window": ws.windows.first().cloned().unwrap_or_default(),
                         "window_count": ws.windows.len(),
+                        "persistent": ws.persistent,
+                        "previous": !active && self.previous.get(&ws.output) == Some(&ws.id),
                     })
                 })
                 .collect();
@@ -1346,8 +1416,8 @@ mod tests {
         }
 
         /// Apply the include like Umbriel does: a changed rule set declares
-        /// new names, pins each declared workspace to its rule's output, and
-        /// retires names without a rule. Nothing happens when the config does
+        /// new names on their rule's output, and retires names without a rule
+        /// once they are left. Nothing happens when the config does
         /// not include the file or the file does not parse.
         fn reload(&mut self) {
             if !self.registered || self.overridden {
@@ -1366,7 +1436,7 @@ mod tests {
                         .map(|rule| {
                             (
                                 rule["name"].as_str().unwrap().to_owned(),
-                                rule["output"].as_str().unwrap().to_owned(),
+                                rule["home_output"].as_str().unwrap().to_owned(),
                             )
                         })
                         .collect()
@@ -1375,42 +1445,35 @@ mod tests {
             if rules == self.rules {
                 return;
             }
-            let retired: Vec<(String, String)> = self
-                .workspaces
-                .iter()
-                .filter(|w| w.declared && !rules.iter().any(|(name, _)| *name == w.name))
-                .map(|w| (w.output.clone(), w.id.clone()))
-                .collect();
-            for (output, id) in retired {
-                let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
-                ws.declared = false;
-                ws.named = false;
-                if ws.windows.is_empty() {
-                    self.deactivate(&output, &id);
-                    self.workspaces.retain(|w| w.id != id);
-                }
+            for ws in self.workspaces.iter_mut().filter(|w| w.named) {
+                let declared = rules.iter().any(|(name, _)| *name == ws.name);
+                // One declared in the user's own config stays persistent.
+                ws.persistent = declared || (ws.persistent && !ws.declared);
+                ws.declared = declared;
             }
+            self.prune();
             for (name, output) in &rules {
                 if !self.outputs.contains(output) {
                     continue;
                 }
-                let Some(ws) = self.named(name) else {
-                    if !self.fixed.contains(output) {
-                        self.add(Some(name), output, true);
-                    }
-                    continue;
-                };
-                if ws.output != *output {
-                    let (from, id) = (ws.output.clone(), ws.id.clone());
-                    self.deactivate(&from, &id);
-                    self.next += 1;
-                    let moved = format!("{output}:{}", self.next);
-                    let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
-                    ws.output.clone_from(output);
-                    ws.id = moved;
+                // One that exists already stays on its output.
+                if self.named(name).is_none() && !self.fixed.contains(output) {
+                    self.add(Some(name), output, true);
                 }
             }
             self.rules = rules;
+        }
+
+        /// Remove the retired workspaces nothing holds any more.
+        fn prune(&mut self) {
+            let active = &self.active;
+            self.workspaces.retain(|w| {
+                !w.named
+                    || w.persistent
+                    || w.reserved
+                    || !w.windows.is_empty()
+                    || active[&w.output] == w.id
+            });
         }
 
         /// The workspace an action's `workspace` and `output` fields select.
@@ -1418,7 +1481,13 @@ mod tests {
             let output = request["output"].as_str().unwrap_or(&self.focused_output);
             let on_output = || self.workspaces.iter().filter(|w| w.output == output);
             let found = match &request["workspace"] {
-                Value::String(name) => on_output().find(|w| w.named && w.name == *name),
+                Value::String(name) => {
+                    ensure!(
+                        request.get("output").is_none(),
+                        "named workspaces are global"
+                    );
+                    self.named(name)
+                }
                 index => on_output().nth(index.as_u64().unwrap() as usize - 1),
             };
             Ok(found.context("Umbriel: unknown workspace")?.id.clone())
@@ -1432,8 +1501,12 @@ mod tests {
                 .unwrap()
                 .output
                 .clone();
-            self.active.insert(output.clone(), id.to_owned());
+            let shown = self.active.insert(output.clone(), id.to_owned());
+            if let Some(shown) = shown.filter(|shown| shown != id) {
+                self.previous.insert(output.clone(), shown);
+            }
             self.focused_output = output;
+            self.prune();
         }
 
         fn action(&mut self, request: &Value) -> anyhow::Result<Value> {
@@ -1472,6 +1545,10 @@ mod tests {
                         self.outputs.iter().any(|o| o == destination),
                         "Umbriel: unknown output: {destination}"
                     );
+                    ensure!(
+                        request.get("output").is_none(),
+                        "named workspaces are global"
+                    );
                     let name = request["workspace"].as_str().unwrap().to_owned();
                     self.move_to_output(&name, destination);
                 }
@@ -1509,7 +1586,7 @@ mod tests {
                     let value: Vec<Value> = world
                         .rules
                         .iter()
-                        .map(|(name, output)| json!({"name": name, "output": output}))
+                        .map(|(name, output)| json!({"name": name, "home_output": output}))
                         .collect();
                     Ok(json!({"override": world.overridden, "value": value}))
                 }
@@ -1674,7 +1751,7 @@ mod tests {
     fn a_header_from_before_runs_were_recorded_is_adopted() {
         let (client, fake, include) = session("legacy");
         let legacy = format!(
-            "{HEADER}{}\n[[workspace]]\nname = \"dyn-b\"\noutput = \"OUT-1\"\n",
+            "{HEADER}{}\n[[workspace]]\nname = \"dyn-b\"\nhome_output = \"OUT-1\"\n",
             r#"{"dyn-b":{"output":"OUT-1","title":"Kept"}}"#
         );
         fs::write(&include, legacy).unwrap();
@@ -1847,6 +1924,59 @@ mod tests {
         assert!(rules_in(&include).contains_key("dyn-a"));
     }
 
+    fn delete(client: &Client, ch: char) -> anyhow::Result<bool> {
+        let pending = client.begin_delete("dyn-", ch)?;
+        client.finish_delete("dyn-", ch, &pending)
+    }
+
+    #[test]
+    fn deleting_the_focused_workspace_returns_to_the_previous_one() {
+        let (client, fake, _) = session("delete-focused");
+        for name in ["dyn-a", "dyn-b", "dyn-c"] {
+            switch(&client, name, &[]).unwrap();
+        }
+        switch(&client, "dyn-a", &[]).unwrap();
+        switch(&client, "dyn-b", &[]).unwrap();
+        assert!(delete(&client, 'b').unwrap());
+        let world = fake.world();
+        assert!(world.named("dyn-b").is_none());
+        assert_eq!(world.focused().name, "dyn-a");
+    }
+
+    #[test]
+    fn deleting_a_workspace_shown_on_another_output_keeps_the_focus() {
+        let (client, fake, _) = session("delete-active");
+        switch(&client, "dyn-a", &[]).unwrap();
+        fake.world().focus("OUT-2:2");
+        assert!(delete(&client, 'a').unwrap());
+        let world = fake.world();
+        assert!(world.named("dyn-a").is_none());
+        assert_eq!(world.focused().id, "OUT-2:2");
+    }
+
+    #[test]
+    fn a_workspace_held_by_a_pending_launch_counts_as_deleted() {
+        let (client, fake, _) = session("lingering");
+        switch(&client, "dyn-a", &[argv("true")]).unwrap();
+        let reserve = |reserved| {
+            let mut world = fake.world();
+            let ws = world.workspaces.iter_mut().find(|w| w.name == "dyn-a");
+            ws.unwrap().reserved = reserved;
+        };
+        reserve(true);
+        assert!(delete(&client, 'a').unwrap());
+        assert!(fake.world().named("dyn-a").is_some());
+        assert!(!client.dynamic_workspace_exists("dyn-", 'a').unwrap());
+
+        // The key creates it again where the user is now, programs included.
+        fake.world().focus("OUT-2:2");
+        assert!(switch(&client, "dyn-a", &[argv("kitty")]).unwrap());
+        let world = fake.world();
+        assert_eq!(world.focused().name, "dyn-a");
+        assert_eq!(world.focused().output, "OUT-2");
+        assert_eq!(world.spawned, ["exec true", "exec kitty"]);
+    }
+
     #[test]
     fn a_delete_someone_else_finished_reports_nothing_removed() {
         let (client, _, _) = session("delete-raced");
@@ -1982,7 +2112,7 @@ mod tests {
         let contents = render("run-1", &rules).unwrap();
         let toml: toml::Value = toml::from_str(&contents).unwrap();
         assert_eq!(toml["workspace"][0]["name"].as_str(), Some("dyn-b"));
-        assert_eq!(toml["workspace"][0]["output"].as_str(), Some("DP-2"));
+        assert_eq!(toml["workspace"][0]["home_output"].as_str(), Some("DP-2"));
         let (owner, parsed) = parse_include(&contents).unwrap();
         assert_eq!(owner.as_deref(), Some("run-1"));
         assert_eq!(parsed["dyn-b"].title, rules["dyn-b"].title);

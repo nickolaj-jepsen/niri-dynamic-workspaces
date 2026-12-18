@@ -7,7 +7,7 @@
     niri-flake.url = "github:sodiboo/niri-flake";
     niri-flake.inputs.nixpkgs.follows = "nixpkgs";
     # Only the `umbriel` dev shell uses it, for e2e/test-umbriel.sh.
-    umbriel.url = "github:noctalia-dev/umbriel";
+    umbriel.url = "github:noctalia-dev/umbriel/v1.1.0";
     umbriel.inputs.nixpkgs.follows = "nixpkgs";
     umbriel.inputs.xdg-desktop-portal-umbriel.inputs.nixpkgs.follows = "nixpkgs";
   };

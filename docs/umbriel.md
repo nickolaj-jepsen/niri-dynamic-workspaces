@@ -64,7 +64,8 @@ without workspace titles.
   stable native name (e.g. `dyn-a`): changing the rule's name would create a new
   workspace rather than retitle the old one.
 - Delete works on app-owned workspaces only. As on Niri it asks the windows
-  to close first, and keeps the workspace when one stays open. The daemon's
+  to close first, and keeps the workspace when one stays open. Deleting the
+  workspace you are on returns to the previous one on that output. The daemon's
   `auto_delete_empty` cleanup likewise leaves workspaces declared in your own
   Umbriel config alone.
 - Programs use Umbriel's `spawn` action and its launch activation token. There
@@ -72,5 +73,6 @@ without workspace titles.
 - Umbriel's move action targets the currently focused window. The overlay
   rejects the move if that window no longer matches its captured window.
 
-The prototype was tested on Umbriel 0.1.0 (`6a7ee95`), the revision the
-`umbriel` dev shell builds for `just e2e-umbriel`.
+It needs Umbriel 1.0 or later, where named workspaces are global. The prototype
+was tested on Umbriel 1.1.0, the version the `umbriel` dev shell builds for
+`just e2e-umbriel`.
