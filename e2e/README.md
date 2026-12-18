@@ -20,6 +20,16 @@ The suite drives `target/debug/niri-dynamic-workspaces` (`NDW_BIN` picks
 another binary). Keep it a debug build: `daemon_frees_closed_overlays` counts
 the `debug: overlay window freed` lines only debug builds log.
 
+## Shared scenarios
+
+`scenarios.sh` holds what every compositor must do: create, switch, delete,
+rename, move a window, order the programs' columns, record a directory and
+clean up empty workspaces. `test.sh` sources it and runs each scenario in a
+fresh session. A scenario reaches the compositor only through the `wm_*`
+functions listed at the top of the file, so a new backend's suite defines those
+and gets the scenarios with them. Put a test there unless
+it depends on how one compositor works or needs the overlay's clicks and keys.
+
 ## Verbs
 
 | Command | What it does |

@@ -72,17 +72,24 @@ general() {
     ' "$(config_toml)" | "$h" config
 }
 
-test_switch_creates_workspace() {
-    "$h" app switch a || return 1
-    until_true has_ws dyn-a && focused_is dyn-a
+# shellcheck source=e2e/scenarios.sh
+. "$here/scenarios.sh"
+wm_app() { "$h" app "$@"; }
+wm_config() { "$h" config; }
+wm_daemon() { "$h" daemon; }
+wm_scratch() { "$h" run printenv XDG_CONFIG_HOME; }
+# A title may follow the key in the name.
+wm_has() { "$h" state | jq -e --arg k "dyn-$1" 'any(.[]; .name // "" | split(" ")[0] == $k)' >/dev/null; }
+wm_focused_key() { "$h" state | jq -r '.[] | select(.is_focused).name // "" | capture("^dyn-(?<k>.)( |$)").k'; }
+wm_apps_on() {
+    local ws
+    ws=$("$h" state | jq --arg k "dyn-$1" '.[] | select(.name // "" | split(" ")[0] == $k).id')
+    windows | jq -r --argjson ws "${ws:-null}" '[.[] | select(.workspace_id == $ws)]
+        | sort_by(.layout.pos_in_scrolling_layout) | map(.app_id) | join(" ")'
 }
-
-test_delete_removes_workspace() {
-    "$h" app switch a && "$h" app switch b || return 1
-    until_true has_ws dyn-a || return 1
-    "$h" app delete a || return 1
-    until_true no_ws dyn-a
-}
+wm_focused_app() { windows | jq -r '.[] | select(.is_focused).app_id'; }
+wm_window() { spawn_window "$1"; }
+for name in "${scenarios[@]}"; do eval "test_$name() { scenario_$name; }"; done
 
 # stop_window: SIGSTOP the only window's client, which then leaves close requests unanswered; prints its pid.
 # Callers must SIGCONT it: a stopped client outlives the session.
@@ -120,12 +127,6 @@ test_delete_keeps_workspace_with_open_window() {
     ok=$?
     kill -CONT "$pid"
     return "$ok"
-}
-
-test_move_window_moves_it() {
-    "$h" app switch a && spawn_window || return 1
-    "$h" app move-window b || return 1
-    until_true window_on dyn-b
 }
 
 # Once to an existing workspace (moved by name), once to a new one (by id).
@@ -800,16 +801,6 @@ test_unknown_key_reaches_caller_via_daemon() {
     [[ $status == 0 && $err == *"unknown key 'general.hover_previw'"* ]] && until_true has_ws dyn-a
 }
 
-test_daemon_deletes_empty_workspaces() {
-    general auto_delete_empty true && add_hooks || return 1
-    "$h" daemon || return 1
-    "$h" app switch a && spawn_window || return 1
-    "$h" app switch b && "$h" app switch c || return 1
-    # Covers the debounce (0.5 s quiet, 2 s at most) and the 0.5 s confirming pass.
-    until_true_for 15 no_ws dyn-b && has_ws dyn-a && has_ws dyn-c || return 1
-    until_true has_mark deleted-dyn-b
-}
-
 # The new workspace stays empty until its program maps, and must outlive the user leaving it.
 test_daemon_keeps_workspace_for_slow_program() {
     local id
@@ -874,11 +865,9 @@ test_daemon_frees_closed_overlays() {
 }
 
 tests=(
-    switch_creates_workspace
-    delete_removes_workspace
+    "${scenarios[@]}"
     delete_closes_windows_before_unnaming
     delete_keeps_workspace_with_open_window
-    move_window_moves_it
     move_window_no_follow
     move_window_without_window_creates_nothing
     hooks_outlive_the_process
@@ -935,7 +924,6 @@ tests=(
     daemon_serves_invocations
     daemon_forwards_errors_to_caller
     unknown_key_reaches_caller_via_daemon
-    daemon_deletes_empty_workspaces
     daemon_keeps_workspace_for_slow_program
     overlay_hover_keeps_empty_origin
     overlay_hover_commit_cleans_origin
