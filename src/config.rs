@@ -324,7 +324,25 @@ pub struct Template {
     pub cwd: Option<String>,
 }
 
+impl Template {
+    /// What to call a workspace this template has yet to create: its title,
+    /// or its own name while the title depends on variables.
+    fn label(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .filter(|title| extract_variable_references(title).is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
 impl ResolvedConfig {
+    /// The label of a key whose workspace does not exist yet.
+    pub fn uncreated_name(&self, ch: char) -> Option<&str> {
+        let name = self.workspace_names.get(&ch).map(String::as_str);
+        name.or_else(|| self.template_for(ch).map(Template::label))
+    }
+
     /// Return the programs configured for a workspace key, falling back to defaults.
     pub fn programs_for(&self, ch: char) -> &[String] {
         self.workspace_programs
@@ -1920,6 +1938,38 @@ mod tests {
         assert!(resolved.template_for('a').is_none());
         assert!(!resolved.should_show_templates('d'));
         assert!(resolved.should_show_templates('a'));
+    }
+
+    #[test]
+    fn uncreated_name_prefers_the_name_then_a_literal_title() {
+        let config = parse_config(
+            r#"
+[workspace.a]
+template = "titled"
+[workspace.b]
+template = "variable"
+[workspace.c]
+template = "titled"
+name = "Named"
+[workspace.d]
+programs = ["kitty"]
+
+[template.titled]
+programs = ["kitty"]
+title = "Title"
+[template.variable]
+programs = ["kitty {{path}}"]
+title = "dev: {{path}}"
+[template.variable.variables.path]
+name = "Path"
+"#,
+            Path::new("c.toml"),
+        );
+        assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+        assert_eq!(config.uncreated_name('a'), Some("Title"));
+        assert_eq!(config.uncreated_name('b'), Some("variable"));
+        assert_eq!(config.uncreated_name('c'), Some("Named"));
+        assert_eq!(config.uncreated_name('d'), None);
     }
 
     #[test]

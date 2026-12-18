@@ -132,7 +132,8 @@ name = "Browser"                       # optional display name shown on the key
 programs = ["firefox", "slack"]        # programs launched on create (replaces defaults)
 # template = "dev"                     # or create it from a template, skipping
 #                                      # the picker (see Templates); replaces programs
-# Configured workspaces that don't exist yet appear as muted keys.
+# Configured workspaces that don't exist yet appear as muted keys, one bound to
+# a template under the template's title (its name while the title has variables).
 
 [workspace.b]
 programs = ["kitty --title myterm"]    # arguments split with shell quoting rules
