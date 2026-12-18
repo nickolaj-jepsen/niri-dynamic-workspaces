@@ -27,6 +27,7 @@ scenarios=(
     missing_program_is_named
     cwd_is_recorded_until_delete
     hooks_get_the_recorded_directory
+    list_prints_live_workspaces
     daemon_removes_empty_workspaces
 )
 
@@ -174,6 +175,38 @@ CONFIG
     # A moved window leaves p to the daemon's cleanup; b has no directory.
     wm_app move-window b && within 15 gone p || return 1
     within 5 hooks_got created "p=$dir" "p=$dir" b= && within 5 hooks_got deleted "p=$dir" "p=$dir"
+}
+
+# listed <jq-filter>: the filter holds for `list --json`.
+listed() { wm_app list --json | jq -e "$@" >/dev/null; }
+
+scenario_list_prints_live_workspaces() {
+    local dir
+    dir="$(wm_scratch)/listed" && mkdir "$dir" || return 1
+    configure <<CONFIG || return 1
+[workspace.q]
+name = "Named"
+
+[workspace.p]
+template = "project"
+
+[template.project]
+programs = ["true"]
+cwd = "$dir"
+CONFIG
+    [[ $(wm_app list --json) == "[]" && -z $(wm_app list) ]] || return 1
+    # Not in keyboard order, which is p's row before a's.
+    wm_app switch a --title 'My Project' && wm_window one && wm_window two || return 1
+    wm_app switch p && within 5 focused_key_is p && wm_app switch q || return 1
+    within 5 focused_key_is q || return 1
+    [[ $(wm_app list) == $'q\tNamed\np\tdyn-p\na\tMy Project' ]] || return 1
+    within 5 listed --arg dir "$dir" '
+        map(.key) == ["q", "p", "a"]
+        and (.[0] | .name == "dyn-q" and .title == "Named" and .focused and .active and .cwd == null)
+        and (.[1] | .title == null and .cwd == $dir and .windows == 0 and (.focused | not))
+        and (.[2] | .name == "dyn-a My Project" and .title == "My Project" and .windows == 2)
+        and all(.[]; (.output | type) == "string" and .urgent == false)' || return 1
+    wm_app delete a && within 5 listed 'map(.key) == ["q", "p"]'
 }
 
 scenario_daemon_removes_empty_workspaces() {

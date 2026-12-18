@@ -149,11 +149,7 @@ fn build_dyn_workspace_infos(
             let is_focused = Some(ws.id) == focused_ws_id;
             let is_active = !is_focused && ws.is_active;
 
-            let name = config
-                .workspace_names
-                .get(&ch)
-                .cloned()
-                .or_else(|| title.map(String::from));
+            let name = config.live_name(ch, title);
             let is_urgent = ws.is_urgent || urgent_ws_ids.contains(&ws.id);
 
             Some(DynWorkspaceInfo {
@@ -204,7 +200,7 @@ fn build_dyn_workspace_infos(
                 .is_some_and(|n| backend::current().same_workspace_name(n, target))
         });
         let is_focused = live.is_some_and(|ws| Some(ws.id) == focused_ws_id);
-        let name = config.workspace_names.get(&ch).cloned();
+        let name = config.live_name(ch, None);
         infos.push(DynWorkspaceInfo {
             char_id: ch,
             is_focused,

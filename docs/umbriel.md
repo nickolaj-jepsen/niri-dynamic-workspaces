@@ -63,9 +63,9 @@ hide_when_empty = true
 ## Working directories
 
 Templates work here too, `cwd` included: the path is kept in this app's include
-next to the title, and `cwd` reads it back as on Niri, from any shell in the
-session. Hooks get it as `NDW_CWD`. A restarted Umbriel starts without
-directories, just as it starts without workspace titles.
+next to the title, and `cwd` and `list --json` read it back as on Niri, from any
+shell in the session. Hooks get it as `NDW_CWD`. A restarted Umbriel starts
+without directories, just as it starts without workspace titles.
 
 ## Prototype limits
 
@@ -74,9 +74,9 @@ directories, just as it starts without workspace titles.
   pulls it to the current output first. Umbriel's own `cross_output_switch =
   "pull"` applies here too, and makes every switch pull. A workspace follows
   its output when that is unplugged and returns with it.
-- Rename and template titles appear in this app's overlay only. Umbriel shows the
-  stable native name (e.g. `dyn-a`): changing the rule's name would create a new
-  workspace rather than retitle the old one.
+- Rename and template titles appear in this app's overlay and `list` only.
+  Umbriel shows the stable native name (e.g. `dyn-a`): changing the rule's name
+  would create a new workspace rather than retitle the old one.
 - Delete works on app-owned workspaces only. As on Niri it asks the windows
   to close first, and keeps the workspace when one stays open. Deleting the
   workspace you are on returns to the previous one on that output. The daemon's

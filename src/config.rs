@@ -344,6 +344,12 @@ impl Template {
 }
 
 impl ResolvedConfig {
+    /// What to call a live workspace: its configured name, else its `title`.
+    pub fn live_name(&self, ch: char, title: Option<&str>) -> Option<String> {
+        let name = self.workspace_names.get(&ch).map(String::as_str);
+        name.or(title).map(str::to_owned)
+    }
+
     pub fn uncreated_name(&self, ch: char) -> Option<&str> {
         let name = self.workspace_names.get(&ch).map(String::as_str);
         name.or_else(|| self.template_for(ch).map(Template::label))
@@ -1448,7 +1454,7 @@ fn from_contents(path: &Path, read: &Result<Option<String>, String>) -> Resolved
 ///
 /// Text that does not parse yields the defaults plus one error diagnostic.
 /// Keys the config does not know are warnings, listed before the others.
-fn parse_config(text: &str, path: &Path) -> ResolvedConfig {
+pub(crate) fn parse_config(text: &str, path: &Path) -> ResolvedConfig {
     let mut unknown = Vec::new();
     let parsed: Result<Config, _> = toml::Deserializer::parse(text)
         .and_then(|de| serde_ignored::deserialize(de, |key| unknown.push(key.to_string())));

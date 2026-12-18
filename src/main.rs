@@ -3,6 +3,7 @@ mod backend;
 mod cleanup;
 mod config;
 mod events;
+mod list;
 mod niri;
 mod notify;
 mod programs;
@@ -13,7 +14,7 @@ mod ui;
 mod umbriel;
 
 use std::cell::RefCell;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -103,6 +104,12 @@ enum Command {
         /// Workspace key (a-z, 0-9) — default: the focused workspace
         #[arg(value_parser = parse_key_arg)]
         key: Option<char>,
+    },
+    /// List the dynamic and pinned workspaces: key and name, tab-separated
+    List {
+        /// Print a JSON array with more about each workspace
+        #[arg(long)]
+        json: bool,
     },
     /// Set or clear the title of a dynamic workspace
     Rename {
@@ -399,6 +406,20 @@ fn run_cwd(path: Option<&Path>, key: Option<char>) -> i32 {
     }
 }
 
+/// Run `list`. Like [`run_cwd`] it only reads, before GTK starts.
+fn run_list(path: Option<&Path>, json: bool) -> i32 {
+    let cfg = config::load_config(path);
+    let printed = list::render(backend::current(), &cfg, json)
+        .and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
+    match printed {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    }
+}
+
 fn act_on_scratchpad(
     mode: ui::Mode,
     ch: char,
@@ -570,6 +591,20 @@ fn handle_overlay(
     ui::build_ui(app, &cfg, &view);
 }
 
+/// Run the commands that use IPC only and need no GTK; `None` for the others.
+fn run_ipc_only(cli: &Cli) -> Option<i32> {
+    let config = cli.config.as_deref();
+    match cli.command {
+        Some(Command::Rename { target, ref title }) => {
+            let report = |msg: &str| eprintln!("{msg}");
+            Some(run_rename(config, target, title.as_deref(), report))
+        }
+        Some(Command::Cwd { key }) => Some(run_cwd(config, key)),
+        Some(Command::List { json }) => Some(run_list(config, json)),
+        _ => None,
+    }
+}
+
 fn main() -> glib::ExitCode {
     // Pre-parse so --help / --version and bad arguments are handled in the
     // caller before GTK starts (important when a daemon is already running).
@@ -589,15 +624,8 @@ fn main() -> glib::ExitCode {
         notify_before_start(cli.command.as_ref(), &e);
         return glib::ExitCode::FAILURE;
     }
-    // Rename and cwd use IPC only and do not initialize GTK.
-    if let Some(Command::Rename { target, ref title }) = cli.command {
-        return run_rename(cli.config.as_deref(), target, title.as_deref(), |msg| {
-            eprintln!("{msg}");
-        })
-        .into();
-    }
-    if let Some(Command::Cwd { key }) = cli.command {
-        return run_cwd(cli.config.as_deref(), key).into();
+    if let Some(status) = run_ipc_only(&cli) {
+        return status.into();
     }
 
     let app = gtk4::Application::builder()
@@ -634,6 +662,7 @@ fn main() -> glib::ExitCode {
         let (mode, key) = match cli.command {
             // main() runs these before GTK starts; only here for exhaustiveness.
             Some(Command::Cwd { key }) => return run_cwd(cli.config.as_deref(), key),
+            Some(Command::List { json }) => return run_list(cli.config.as_deref(), json),
             Some(Command::Check) => {
                 return check_config(
                     cli.config.as_deref(),
@@ -945,6 +974,18 @@ programs = ["typo"]
             };
             assert_eq!(e.exit_code(), 2, "{args:?}");
         }
+    }
+
+    #[test]
+    fn cli_parses_list() {
+        for (args, expected) in [
+            (&["ndw", "list"][..], false),
+            (&["ndw", "list", "--json"], true),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.command, Some(Command::List { json }) if json == expected));
+        }
+        assert!(Cli::try_parse_from(["ndw", "list", "a"]).is_err());
     }
 
     #[test]

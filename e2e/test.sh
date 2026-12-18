@@ -626,6 +626,22 @@ test_overlay_escape_closes() {
     "$h" closed && no_ws dyn-c
 }
 
+# A pinned key lists its target, not the dynamic workspace it hides.
+test_list_follows_pins() {
+    "$h" run niri msg action set-workspace-name 01 && until_true has_ws 01 || return 1
+    "$h" app switch q --title Hidden && spawn_window && "$h" app switch a || return 1
+    until_true has_ws dyn-a || return 1
+    add_config <<'EOF' || return 1
+[workspace.q]
+static = "01"
+
+[workspace.w]
+static = "missing"
+EOF
+    [[ $("$h" app list) == $'q\t01\na\tdyn-a' ]] || return 1
+    "$h" app list --json | jq -e '.[0] | .name == "01" and .title == null and .windows == 0 and .cwd == null' >/dev/null
+}
+
 test_invalid_key_fails_in_caller() {
     local err status
     err=$("$h" app switch Q 2>&1 >/dev/null)
@@ -1126,6 +1142,7 @@ tests=(
     cli_cwd_without_one
     cli_cwd_follows_delete_and_rename
     cli_cwd_missing_directory_fails
+    list_follows_pins
     form_click_picks_option
     form_checks_path_without_dir_options
     form_takes_typed_command_value

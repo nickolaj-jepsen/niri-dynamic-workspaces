@@ -456,6 +456,7 @@ Variable and class names are covered by semver. The widget tree between them is 
 - **`niri-dynamic-workspaces daemon`** — starts as a background daemon (no overlay shown)
 - **`niri-dynamic-workspaces check`** — lists config problems and exits non-zero if there are any; needs no display. In a niri or Umbriel session it also notes programs that are not installed (see [Troubleshooting](#troubleshooting))
 - **`niri-dynamic-workspaces rename <KEY|focused> [TITLE]`** — sets the title of an existing dynamic workspace, or clears it when TITLE is omitted or empty (see [Renaming](#renaming))
+- **`niri-dynamic-workspaces list [--json]`** — prints the dynamic and pinned workspaces (see [Listing workspaces](#listing-workspaces))
 
 Every command takes `-c/--config FILE` to read another config file.
 
@@ -583,6 +584,40 @@ exec kitty
 
 Deleting a workspace forgets its directory, and retitling keeps it, so a
 recreated workspace never inherits the directory of the one it replaced.
+
+#### Listing workspaces
+
+`list` prints one line for each live dynamic workspace and each pinned one that
+exists, in the order of the drawn keyboard: the key, a tab, and the name on its
+card, or the compositor's name for a workspace without one. Like `cwd` it only
+reads, and needs no display.
+
+That is enough to search workspaces by title with fuzzel and switch to the
+choice:
+
+```kdl
+binds {
+    Mod+S hotkey-overlay-title="Search Workspaces" { spawn "sh" "-c" "key=$(niri-dynamic-workspaces list | fuzzel --dmenu | cut -f1) && [ -n \"$key\" ] && niri-dynamic-workspaces switch \"$key\""; }
+}
+```
+
+`list --json` prints an array of objects for status bars and scripts:
+
+| Field | Value |
+|-------|-------|
+| `key` | the workspace key |
+| `name` | the full name, title included, like `dyn-a My project` |
+| `title` | the name on the card: the configured one, else the title; `null` without either |
+| `output` | the monitor it is on, or `null` |
+| `focused` | whether it has the focus |
+| `active` | whether it is the visible workspace of its monitor |
+| `urgent` | whether it or one of its windows asks for attention |
+| `windows` | the number of windows |
+| `cwd` | the [working directory](#working-directory) recorded for it, or `null` |
+
+Later versions may add fields but will not change or remove these. A key mapped
+to a pinned workspace or a scratchpad does not list a dynamic workspace of the
+same key, since pressing it goes elsewhere; scratchpads are not listed.
 
 #### Renaming
 
