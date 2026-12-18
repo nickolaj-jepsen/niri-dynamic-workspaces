@@ -19,11 +19,11 @@ use gtk4::{
     ScrolledWindow,
 };
 
-use crate::actions::HookInfo;
-use crate::config::{Select, TemplateVariable, VariableType};
+use crate::actions::CreateRequest;
+use crate::config::{Select, Template, TemplateVariable, VariableType};
 
 use super::metrics::{apply_scaled_css, KeyboardMetrics};
-use super::picker::{show_template_picker, TemplateOption};
+use super::picker::show_template_picker;
 use super::{
     attach_close_on_backdrop_click, build_hint_footer, create_error_revealer,
     format_workspace_display, matches_close_keybind, new_key_controller, populate_overlay,
@@ -700,12 +700,7 @@ fn build_variable_row(
     slot
 }
 
-pub(super) fn show_variable_input(
-    option: &TemplateOption,
-    ch: char,
-    ctx: &ActionContext,
-    template_name: Option<String>,
-) {
+pub(super) fn show_variable_input(template: &Template, ch: char, ctx: &ActionContext) {
     let window = &ctx.window;
     ctx.session.in_subview.set(true);
     remove_app_controllers(window);
@@ -727,7 +722,7 @@ pub(super) fn show_variable_input(
     let title = Label::builder()
         .label(format!(
             "{} \u{2192} {}",
-            option.name,
+            template.name,
             format_workspace_display(ch, config)
         ))
         .css_classes(["variable-title"])
@@ -762,7 +757,7 @@ pub(super) fn show_variable_input(
         .css_classes(["variable-form"])
         .build();
 
-    let widgets: Vec<Rc<RefCell<VariableWidget>>> = option
+    let widgets: Vec<Rc<RefCell<VariableWidget>>> = template
         .variables
         .iter()
         .map(|var| build_variable_row(var, &form, &metrics, &var_ctx, &cancel))
@@ -783,7 +778,7 @@ pub(super) fn show_variable_input(
         first.borrow().grab_focus();
     }
 
-    attach_variable_input_key_handler(&var_ctx, ch, &widgets, option, template_name, cancel);
+    attach_variable_input_key_handler(&var_ctx, ch, &widgets, template, cancel);
     attach_close_on_backdrop_click(window, &container);
 }
 
@@ -791,18 +786,13 @@ fn attach_variable_input_key_handler(
     ctx: &ActionContext,
     ch: char,
     widgets: &[Rc<RefCell<VariableWidget>>],
-    option: &TemplateOption,
-    template_name: Option<String>,
+    template: &Template,
     cancel: Arc<AtomicBool>,
 ) {
     let key_ctx = ctx.clone();
     let close_keybinds = ctx.session.config.close_keybinds.clone();
-    let prefix = ctx.session.config.workspace_prefix.clone();
     let widgets: Vec<Rc<RefCell<VariableWidget>>> = widgets.to_vec();
-    let programs = option.programs.clone();
-    let template_title = option.title.clone();
-    let template_variables = option.variables.clone();
-    let template_cwd = option.cwd.clone();
+    let template = template.clone();
 
     let key_controller = new_key_controller(&ctx.session);
     key_controller.connect_key_pressed(move |ctrl, key, keycode, _| {
@@ -838,7 +828,7 @@ fn attach_variable_input_key_handler(
             }
             // Widgets were built from the same variables, in the same order.
             let mut values = HashMap::new();
-            for (var, widget) in template_variables.iter().zip(widgets.iter()) {
+            for (var, widget) in template.variables.iter().zip(widgets.iter()) {
                 let value = widget.borrow().value();
                 match value {
                     Ok(value) => {
@@ -851,25 +841,9 @@ fn attach_variable_input_key_handler(
                     }
                 }
             }
-            let title = crate::config::resolve_workspace_title(
-                template_title.as_deref(),
-                &template_variables,
-                &values,
-            );
-            let full_name = crate::config::workspace_name_with_title(&prefix, ch, title.as_deref());
-            let cwd = crate::config::resolve_cwd(template_cwd.as_deref(), &values);
-            let hook_info = HookInfo {
-                template_name: template_name.clone(),
-                variables: values,
-            };
-            switch_and_close(
-                &full_name,
-                ch,
-                &programs,
-                cwd.as_deref(),
-                &key_ctx,
-                &hook_info,
-            );
+            let config = &key_ctx.session.config;
+            let request = CreateRequest::from_template(config, ch, Some(&template), values, None);
+            switch_and_close(ch, &request, &key_ctx);
             return Propagation::Stop;
         }
 

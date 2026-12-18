@@ -20,14 +20,14 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use crate::actions::HookInfo;
+use crate::actions::CreateRequest;
 use crate::backend;
 use crate::config::ResolvedConfig;
 
 use cards::{build_keyboard, build_static_workspace_row, DynWorkspaceInfo, GridModel};
 use keys::KeyVariant;
 use metrics::{apply_scaled_css, find_monitor_for_output, KeyboardMetrics};
-use picker::{select_template_option, show_template_picker, TemplateOption};
+use picker::{create_from_template, show_template_picker};
 pub use theme::install_base as install_base_styles;
 
 /// Extract the output name of the focused workspace from a pre-fetched list.
@@ -809,31 +809,13 @@ fn populate_overlay(
     *session.grid.borrow_mut() = Some(grid);
 }
 
-/// Switch to (or create) a workspace and close the overlay on success.
-///
-/// `cwd` is the new workspace's local directory, recorded for `cwd` to print.
-fn switch_and_close(
-    ws_name: &str,
-    ws_key: char,
-    programs: &[String],
-    cwd: Option<&str>,
-    ctx: &ActionContext,
-    hook_info: &HookInfo,
-) {
+/// Switch to (or create) the workspace for `ch` and close the overlay on success.
+fn switch_and_close(ch: char, request: &CreateRequest, ctx: &ActionContext) {
     let Some(app) = ctx.window.application() else {
         show_error(ctx, "Failed: window has no application");
         return;
     };
-    let result = crate::actions::switch_workspace(
-        &app,
-        &ctx.session.config,
-        ws_key,
-        ws_name,
-        programs,
-        hook_info,
-        cwd,
-    );
-    if let Err(e) = result {
+    if let Err(e) = crate::actions::switch_workspace(&app, &ctx.session.config, ch, request) {
         show_error(ctx, &format!("Failed: {e:#}"));
         return;
     }
@@ -963,15 +945,18 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
                 }
             }
             if let Some(template) = config.template_for(ch).filter(|_| is_uncreated) {
-                select_template_option(&TemplateOption::from(template), ch, ctx);
+                create_from_template(Some(template), ch, ctx);
                 return;
             }
             if is_uncreated && config.should_show_templates(ch) {
                 show_template_picker(ch, ctx);
                 return;
             }
-            let programs = config.programs_for(ch);
-            switch_and_close(&ws_name, ch, programs, None, ctx, &HookInfo::default());
+            let request = CreateRequest {
+                ws_name,
+                ..CreateRequest::from_template(config, ch, None, HashMap::new(), None)
+            };
+            switch_and_close(ch, &request, ctx);
             return;
         }
         Mode::Delete => {

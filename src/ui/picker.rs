@@ -6,8 +6,8 @@ use glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, GestureClick, Label, Orientation, PolicyType, ScrolledWindow};
 
-use crate::actions::HookInfo;
-use crate::config::{ResolvedConfig, Template, TemplateVariable};
+use crate::actions::CreateRequest;
+use crate::config::{ResolvedConfig, Template};
 
 use super::keys;
 use super::metrics::{apply_scaled_css, KeyboardMetrics};
@@ -19,52 +19,39 @@ use super::{
     ActionContext, Mode,
 };
 
-/// An option in the template picker (either "Empty" or a named template).
-pub(super) struct TemplateOption {
-    pub(super) key: Option<char>,
-    /// Display name.
-    pub(super) name: String,
-    /// Config template this option came from; `None` for the built-in "Empty".
-    pub(super) template_name: Option<String>,
-    pub(super) programs: Vec<String>,
-    pub(super) variables: Vec<TemplateVariable>,
-    pub(super) title: Option<String>,
-    /// Local working directory, with its `{{var}}` placeholders unresolved.
-    pub(super) cwd: Option<String>,
-}
+/// An option in the template picker: a template, or `None` for the built-in "Empty".
+struct TemplateOption(Option<Template>);
 
-impl From<&Template> for TemplateOption {
-    fn from(tmpl: &Template) -> Self {
-        Self {
-            key: tmpl.key,
-            name: tmpl.name.clone(),
-            template_name: Some(tmpl.name.clone()),
-            programs: tmpl.programs.clone(),
-            variables: tmpl.variables.clone(),
-            title: tmpl.title.clone(),
-            cwd: tmpl.cwd.clone(),
+impl TemplateOption {
+    fn key(&self) -> Option<char> {
+        match &self.0 {
+            Some(template) => template.key,
+            // Reserved during config resolution.
+            None => Some('1'),
         }
+    }
+
+    fn name(&self) -> &str {
+        self.0.as_ref().map_or("Empty", |t| &t.name)
+    }
+
+    fn programs<'a>(&'a self, config: &'a ResolvedConfig) -> &'a [String] {
+        self.0
+            .as_ref()
+            .map_or(&config.default_programs, |t| &t.programs)
     }
 }
 
 fn build_template_options(config: &ResolvedConfig) -> Vec<TemplateOption> {
-    // "Empty" option always gets key '1' (reserved during config resolution)
-    let empty = TemplateOption {
-        key: Some('1'),
-        name: "Empty".to_string(),
-        template_name: None,
-        programs: config.default_programs.clone(),
-        variables: Vec::new(),
-        title: None,
-        cwd: None,
-    };
-    std::iter::once(empty)
-        .chain(config.picker_templates().map(TemplateOption::from))
+    std::iter::once(None)
+        .chain(config.picker_templates().cloned().map(Some))
+        .map(TemplateOption)
         .collect()
 }
 
 fn build_template_option_widget(
     opt: &TemplateOption,
+    config: &ResolvedConfig,
     is_selected: bool,
     metrics: &KeyboardMetrics,
 ) -> GtkBox {
@@ -80,7 +67,7 @@ fn build_template_option_widget(
         .build();
 
     // Key badge — styled like a small keyboard key
-    let key_text = opt.key.map_or_else(String::new, display_key_char);
+    let key_text = opt.key().map_or_else(String::new, display_key_char);
     let key_badge = Label::builder()
         .label(&key_text)
         .css_classes(["template-key"])
@@ -96,14 +83,15 @@ fn build_template_option_widget(
         .build();
 
     let name_label = Label::builder()
-        .label(&opt.name)
+        .label(opt.name())
         .css_classes(["template-name"])
         .halign(Align::Start)
         .build();
     text_box.append(&name_label);
 
-    if !opt.programs.is_empty() {
-        let programs_text = opt.programs.join(", ");
+    let programs = opt.programs(config);
+    if !programs.is_empty() {
+        let programs_text = programs.join(", ");
         let programs_label = Label::builder()
             .label(&programs_text)
             .css_classes(["template-programs"])
@@ -128,33 +116,16 @@ fn update_selection(option_widgets: &[GtkBox], selected: usize) {
     }
 }
 
-/// Create the workspace for `ch` from `option`, asking for its variables first if it has any.
-pub(super) fn select_template_option(option: &TemplateOption, ch: char, ctx: &ActionContext) {
-    let template_name = option.template_name.clone();
-    if option.variables.is_empty() {
-        let hook_info = HookInfo {
-            template_name,
-            variables: HashMap::new(),
-        };
-        // No variables, so title stays as-is (no substitution needed)
-        let full_name = crate::config::workspace_name_with_title(
-            &ctx.session.config.workspace_prefix,
-            ch,
-            option.title.as_deref(),
-        );
-        // No variables, so nothing to substitute in the template's `cwd`.
-        let cwd = crate::config::resolve_cwd(option.cwd.as_deref(), &HashMap::new());
-        switch_and_close(
-            &full_name,
-            ch,
-            &option.programs,
-            cwd.as_deref(),
-            ctx,
-            &hook_info,
-        );
-    } else {
-        show_variable_input(option, ch, ctx, template_name);
+/// Create the workspace for `ch` from `template` (`None`: the "Empty" option),
+/// asking for its variables first if it has any.
+pub(super) fn create_from_template(template: Option<&Template>, ch: char, ctx: &ActionContext) {
+    if let Some(template) = template.filter(|t| !t.variables.is_empty()) {
+        show_variable_input(template, ch, ctx);
+        return;
     }
+    let config = &ctx.session.config;
+    let request = CreateRequest::from_template(config, ch, template, HashMap::new(), None);
+    switch_and_close(ch, &request, ctx);
 }
 
 pub(super) fn show_template_picker(ch: char, ctx: &ActionContext) {
@@ -203,7 +174,7 @@ pub(super) fn show_template_picker(ch: char, ctx: &ActionContext) {
     let option_widgets: Vec<GtkBox> = options
         .iter()
         .enumerate()
-        .map(|(i, opt)| build_template_option_widget(opt, i == 0, &metrics))
+        .map(|(i, opt)| build_template_option_widget(opt, config, i == 0, &metrics))
         .collect();
 
     // Shared context for the template picker
@@ -225,7 +196,7 @@ pub(super) fn show_template_picker(ch: char, ctx: &ActionContext) {
         let click_options = options.clone();
         let click = GestureClick::new();
         click.connect_released(move |_, _, _, _| {
-            select_template_option(&click_options[i], ch, &click_ctx);
+            create_from_template(click_options[i].0.as_ref(), ch, &click_ctx);
         });
         widget.add_controller(click);
     }
@@ -313,16 +284,16 @@ fn attach_template_key_handler(
         if key == gdk4::Key::Return || key == gdk4::Key::KP_Enter {
             key_ctx.session.held_key.hold(keycode);
             let idx = sel.get();
-            select_template_option(&options[idx], ws_char, &key_ctx);
+            create_from_template(options[idx].0.as_ref(), ws_char, &key_ctx);
             return Propagation::Stop;
         }
 
         // Shortcut keys — match template options
         if let Some((pressed, _)) = keys::workspace_key_press(&event).filter(|(_, m)| m.is_empty())
         {
-            if let Some(opt) = options.iter().find(|o| o.key == Some(pressed)) {
+            if let Some(opt) = options.iter().find(|o| o.key() == Some(pressed)) {
                 key_ctx.session.held_key.hold(keycode);
-                select_template_option(opt, ws_char, &key_ctx);
+                create_from_template(opt.0.as_ref(), ws_char, &key_ctx);
                 return Propagation::Stop;
             }
         }
@@ -368,14 +339,14 @@ mod tests {
 
         assert_eq!(opts.len(), 3);
         // First option is always "Empty" with key '1'
-        assert_eq!(opts[0].name, "Empty");
-        assert_eq!(opts[0].key, Some('1'));
-        assert_eq!(opts[0].programs, vec!["kitty"]);
+        assert_eq!(opts[0].name(), "Empty");
+        assert_eq!(opts[0].key(), Some('1'));
+        assert_eq!(opts[0].programs(&config), ["kitty"]);
         // Templates follow in config order
-        assert_eq!(opts[1].name, "dev");
-        assert_eq!(opts[1].key, Some('d'));
-        assert_eq!(opts[2].name, "browser");
-        assert_eq!(opts[2].key, Some('2'));
+        assert_eq!(opts[1].name(), "dev");
+        assert_eq!(opts[1].key(), Some('d'));
+        assert_eq!(opts[2].name(), "browser");
+        assert_eq!(opts[2].key(), Some('2'));
     }
 
     #[test]
@@ -395,8 +366,8 @@ mod tests {
 
         let opts = build_template_options(&config);
 
-        assert_eq!(opts[0].template_name, None);
-        assert_eq!(opts[1].template_name.as_deref(), Some("Empty"));
+        assert_eq!(opts[0].0.as_ref().map(|t| &t.name), None);
+        assert_eq!(opts[1].0.as_ref().unwrap().name, "Empty");
     }
 
     #[test]
@@ -417,7 +388,7 @@ mod tests {
         let opts = build_template_options(&config);
 
         assert_eq!(opts.len(), 2);
-        assert_eq!(opts[0].name, "Empty");
-        assert!(opts[0].programs.is_empty());
+        assert_eq!(opts[0].name(), "Empty");
+        assert!(opts[0].programs(&config).is_empty());
     }
 }

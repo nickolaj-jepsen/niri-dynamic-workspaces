@@ -18,10 +18,12 @@ pub struct HookInfo {
     pub variables: HashMap<String, String>,
 }
 
-/// How to create a workspace: the arguments of [`switch_workspace`].
-#[derive(Debug)]
+/// How to create a workspace.
+#[derive(Debug, Default)]
 pub struct CreateRequest {
+    /// Full name, title included.
     pub ws_name: String,
+    /// Command strings; `{{name}}` placeholders are filled from `hook_info`.
     pub programs: Vec<String>,
     pub hook_info: HookInfo,
     /// The local working directory its processes start in, already resolved
@@ -29,12 +31,48 @@ pub struct CreateRequest {
     pub cwd: Option<String>,
 }
 
+impl CreateRequest {
+    /// The workspace for `ch` from `template` and a value for each of its
+    /// variables, or without a template from the key's programs.
+    ///
+    /// `title` replaces the template's title, and a blank one leaves the
+    /// workspace untitled.
+    pub fn from_template(
+        config: &ResolvedConfig,
+        ch: char,
+        template: Option<&Template>,
+        values: HashMap<String, String>,
+        title: Option<&str>,
+    ) -> Self {
+        let title = match (title, template) {
+            (Some(title), _) => Some(title.trim().to_string()),
+            (None, Some(t)) => {
+                config::resolve_workspace_title(t.title.as_deref(), &t.variables, &values)
+            }
+            (None, None) => None,
+        };
+        let programs = template.map_or_else(|| config.programs_for(ch), |t| &t.programs);
+        Self {
+            ws_name: config::workspace_name_with_title(
+                &config.workspace_prefix,
+                ch,
+                title.as_deref(),
+            ),
+            programs: programs.to_vec(),
+            cwd: config::resolve_cwd(template.and_then(|t| t.cwd.as_deref()), &values),
+            hook_info: HookInfo {
+                template_name: template.map(|t| t.name.clone()),
+                variables: values,
+            },
+        }
+    }
+}
+
 /// Resolve how the CLI creates the workspace for `ch`: from `template`, or
 /// else the key's own template, filled with `vars` (`NAME`, `VALUE` pairs,
 /// the last one winning); without either, from the key's programs.
 ///
-/// `title` replaces the template's title, and a blank one leaves the
-/// workspace untitled.
+/// `title` is that of [`CreateRequest::from_template`].
 ///
 /// # Errors
 /// When `template` does not exist, when `vars` are given without a
@@ -46,19 +84,19 @@ pub fn resolve_create_request(
     vars: &[(String, String)],
     title: Option<&str>,
 ) -> anyhow::Result<CreateRequest> {
-    let title = title.map(str::trim);
     let template = match template {
         Some(name) => Some(find_template(config, name)?),
         None => config.template_for(ch),
     };
     let Some(template) = template else {
         anyhow::ensure!(vars.is_empty(), "--var needs a template");
-        return Ok(CreateRequest {
-            ws_name: config::workspace_name_with_title(&config.workspace_prefix, ch, title),
-            programs: config.programs_for(ch).to_vec(),
-            hook_info: HookInfo::default(),
-            cwd: None,
-        });
+        return Ok(CreateRequest::from_template(
+            config,
+            ch,
+            None,
+            HashMap::new(),
+            title,
+        ));
     };
     let name = &template.name;
 
@@ -92,22 +130,13 @@ pub fn resolve_create_request(
         missing.join(", ")
     );
 
-    let title = match title {
-        Some(title) => Some(title.to_string()),
-        None => {
-            config::resolve_workspace_title(template.title.as_deref(), &template.variables, &values)
-        }
-    };
-    let cwd = config::resolve_cwd(template.cwd.as_deref(), &values);
-    Ok(CreateRequest {
-        ws_name: config::workspace_name_with_title(&config.workspace_prefix, ch, title.as_deref()),
-        programs: template.programs.clone(),
-        hook_info: HookInfo {
-            template_name: Some(template.name.clone()),
-            variables: values,
-        },
-        cwd,
-    })
+    Ok(CreateRequest::from_template(
+        config,
+        ch,
+        Some(template),
+        values,
+        title,
+    ))
 }
 
 /// The template named `name`; the error lists the configured ones.
@@ -122,14 +151,9 @@ fn find_template<'a>(config: &'a ResolvedConfig, name: &str) -> anyhow::Result<&
     anyhow::bail!("unknown template '{name}' (known: {})", known.join(", "))
 }
 
-/// Switch to a workspace (creating it if needed), spawn its programs, and run
-/// on-create hooks when a new workspace was made.
-///
-/// `programs` are command strings; `{{name}}` placeholders are filled from
-/// `hook_info.variables`. A malformed command fails before anything is created.
-///
-/// `cwd` is the new workspace's local directory, which `cwd` prints back; an
-/// existing workspace keeps the one it was created with.
+/// Switch to the workspace for `ch`, creating it as `request` says if needed:
+/// spawn its programs and run the on-create hooks. A malformed command fails
+/// before anything is created.
 ///
 /// Work the backend leaves over runs on a background thread; see
 /// [`run_held`].
@@ -137,30 +161,28 @@ pub fn switch_workspace(
     app: &gtk4::Application,
     config: &ResolvedConfig,
     ch: char,
-    ws_name: &str,
-    programs: &[String],
-    hook_info: &HookInfo,
-    cwd: Option<&str>,
+    request: &CreateRequest,
 ) -> anyhow::Result<()> {
-    let commands = programs
+    let commands = request
+        .programs
         .iter()
         .map(|program| {
-            config::build_argv(program, &hook_info.variables)
+            config::build_argv(program, &request.hook_info.variables)
                 .with_context(|| format!("failed to parse command '{program}'"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let switched = backend::current().switch_workspace(&Create {
         prefix: &config.workspace_prefix,
         ch,
-        ws_name,
+        ws_name: &request.ws_name,
         commands: &commands,
-        cwd,
+        cwd: request.cwd.as_deref(),
     })?;
     if let Some(job) = switched.background {
         run_held(app, job);
     }
     if switched.created {
-        run_create_hooks(config, ch, ws_name, hook_info);
+        run_create_hooks(config, ch, &request.ws_name, &request.hook_info);
     }
     Ok(())
 }
@@ -351,6 +373,16 @@ type = "text"
                 .cwd,
             None
         );
+    }
+
+    #[test]
+    fn create_request_from_the_empty_option_takes_the_default_programs() {
+        let (config, _) = config::resolve_toml("[general]\ndefault_programs = [\"kitty\"]");
+        let req = CreateRequest::from_template(&config, 'a', None, HashMap::new(), None);
+        assert_eq!(req.ws_name, "dyn-a");
+        assert_eq!(req.programs, ["kitty"]);
+        assert_eq!(req.hook_info, HookInfo::default());
+        assert_eq!(req.cwd, None);
     }
 
     fn error(result: anyhow::Result<CreateRequest>) -> String {

@@ -404,10 +404,10 @@ fn handle_direct_action(
                     app,
                     &cfg,
                     ch,
-                    &ws_name,
-                    &[],
-                    &actions::HookInfo::default(),
-                    None,
+                    &actions::CreateRequest {
+                        ws_name,
+                        ..Default::default()
+                    },
                 );
             }
             let request = actions::resolve_create_request(
@@ -417,15 +417,7 @@ fn handle_direct_action(
                 &create.vars,
                 create.title.as_deref(),
             )?;
-            actions::switch_workspace(
-                app,
-                &cfg,
-                ch,
-                &request.ws_name,
-                &request.programs,
-                &request.hook_info,
-                request.cwd.as_deref(),
-            )
+            actions::switch_workspace(app, &cfg, ch, &request)
         }
         ui::Mode::Delete => {
             let cmdline = cmdline.clone();
