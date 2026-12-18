@@ -182,6 +182,7 @@ umbriel_scenarios=(
     move_leaves_the_window_behind_a_scratchpad
     move_to_a_key_lingering_elsewhere
     delete_elsewhere_pulls_nothing
+    cleanup_keeps_a_workspace_shown_meanwhile
     empty_scratchpad_opens_over_a_window
     scratchpad_key_undoes_the_preview
     daemon_starts_without_an_output
@@ -258,6 +259,17 @@ scenario_delete_elsewhere_pulls_nothing() {
     configure </dev/null && wm_app switch c && wm_window kept && wm_app switch b || return 1
     home=$(output_of c) && next_output && wm_app delete b || return 1
     gone b && [[ $(output_of c) == "$home" ]] && output_is_not "$home"
+}
+
+include_awaited() { grep -q -- "-> FLOCK .*:$(stat -c %i "${include%.toml}.ndw-lock") " /proc/locks; }
+scenario_cleanup_keeps_a_workspace_shown_meanwhile() {
+    configure <<<$'[general]\nauto_delete_empty = true' && wm_app switch a && wm_app switch b || return 1
+    # Hold the cleanup between listing dyn-a and removing it.
+    exec 9>"${include%.toml}.ndw-lock" && flock 9 || return 1
+    wm_daemon 9>&- && within 15 include_awaited || return 1
+    # Closing it is not enough: the daemon's subshell has a copy.
+    umbriel msg workspace-switch dyn-a && flock -u 9 && exec 9>&- || return 1
+    within 15 gone b && wm_has a && focused_key_is a && within 5 hooks_got deleted dyn-b
 }
 
 scenario_empty_scratchpad_opens_over_a_window() {

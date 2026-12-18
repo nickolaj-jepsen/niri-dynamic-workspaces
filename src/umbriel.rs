@@ -954,8 +954,10 @@ impl Client {
     /// for Umbriel to remove it. Returns `false` when it has no rule (any more).
     ///
     /// Umbriel keeps a workspace that loses its rule while it has windows, so
-    /// emptiness is checked under the include's lock.
-    fn retire(&self, prefix: &str, ch: char) -> anyhow::Result<bool> {
+    /// emptiness is checked under the include's lock. So is what cleanup
+    /// `listed`: a workspace that is shown by now stays, where a delete, which
+    /// listed nothing, removes it all the same.
+    fn retire(&self, prefix: &str, ch: char, listed: Option<&Removable>) -> anyhow::Result<bool> {
         let include = self.open()?;
         let name = workspace_name(prefix, ch);
         let mut rules = include.rules.clone();
@@ -965,6 +967,9 @@ impl Client {
         let workspaces = self.workspaces()?;
         reconcile(&mut rules, &workspaces);
         if let Some(ws) = find_named(&workspaces, &name)? {
+            if listed.is_some_and(|listed| ws.active || self.handle(&ws) != listed.id) {
+                return Ok(false);
+            }
             let open = self.windows_on(&ws)?.len();
             ensure!(open == 0, "'{name}' has {open} window(s); it stays");
         }
@@ -974,7 +979,11 @@ impl Client {
                 let ws = find_named(&self.workspaces()?, &name)?;
                 Ok(ws.is_none_or(|w| !w.persistent).then_some(()))
             })
-            .and_then(|()| self.leave(|undeclared| undeclared == name))
+            .and_then(|()| match listed {
+                // Shown only now: it outlives the wait, which brings its rule back.
+                Some(_) => Ok(()),
+                None => self.leave(|undeclared| undeclared == name),
+            })
             .and_then(|()| {
                 self.wait_for(|| {
                     Ok(find_named(&self.workspaces()?, &name)?
@@ -1035,7 +1044,7 @@ impl cleanup::Source for &Client {
     }
 
     fn remove(&mut self, prefix: &str, workspace: &Removable) -> anyhow::Result<bool> {
-        self.retire(prefix, workspace.key)
+        self.retire(prefix, workspace.key, Some(workspace))
     }
 
     fn spawn(&mut self, argv: &[String]) -> anyhow::Result<()> {
@@ -1344,7 +1353,7 @@ impl Backend for Client {
                 None => Ok(0),
             }
         })?;
-        self.retire(prefix, ch)
+        self.retire(prefix, ch, None)
     }
 
     fn spares(&self) -> &Spares {
@@ -1487,6 +1496,8 @@ mod tests {
         quitting: BTreeSet<String>,
         /// Which run of the compositor this is.
         session: String,
+        /// A workspace id the user switches to just before the next reload.
+        switch_on_reload: Option<String>,
     }
 
     impl World {
@@ -1512,6 +1523,7 @@ mod tests {
                 stubborn: BTreeSet::new(),
                 quitting: BTreeSet::new(),
                 session: "run-1".into(),
+                switch_on_reload: None,
             };
             for output in world.outputs.clone() {
                 let id = world.add(None, &output, false);
@@ -1691,6 +1703,9 @@ mod tests {
         /// once they are left. Nothing happens when the config does
         /// not include the file or the file does not parse.
         fn reload(&mut self) {
+            if let Some(id) = self.switch_on_reload.take() {
+                self.focus(&id);
+            }
             if !self.registered || self.overridden {
                 return;
             }
@@ -2481,7 +2496,7 @@ mod tests {
         let (client, _, _) = session("delete-raced");
         switch(&client, "dyn-a", &[]).unwrap();
         let pending = client.begin_delete("dyn-", 'a').unwrap();
-        assert!(client.retire("dyn-", 'a').unwrap());
+        assert!(client.retire("dyn-", 'a', None).unwrap());
         // So the caller runs no hooks a second time.
         assert!(!client.finish_delete("dyn-", 'a', &pending).unwrap());
     }
@@ -2543,6 +2558,37 @@ mod tests {
         thread::sleep(FAST.settle);
         clean_up(&client);
         assert!(fake.world().named("dyn-a").is_some());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_workspace_shown_since_it_was_listed() {
+        let (client, fake, include) = session("cleanup-shown");
+        switch(&client, "dyn-a", &[]).unwrap();
+        switch(&client, "dyn-b", &[]).unwrap();
+        let listed = cleanup::Source::removable(&mut &client, "dyn-").unwrap();
+        assert_eq!(listed.len(), 1);
+        let remove = || cleanup::Source::remove(&mut &client, "dyn-", &listed[0]);
+
+        switch(&client, "dyn-a", &[]).unwrap();
+        assert!(!remove().unwrap());
+        // Shown on an output without the focus counts as well.
+        fake.world().focused_output = "OUT-2".into();
+        assert!(!remove().unwrap());
+        assert!(rules_in(&include).contains_key("dyn-a"));
+
+        // Too late for the check, it still stays shown and gets its rule back.
+        fake.world().focused_output = "OUT-1".into();
+        switch(&client, "dyn-b", &[]).unwrap();
+        let id = fake.world().named("dyn-a").unwrap().id.clone();
+        fake.world().switch_on_reload = Some(id);
+        assert!(remove().is_err());
+        assert_eq!(fake.world().focused().name, "dyn-a");
+        assert!(fake.world().named("dyn-a").unwrap().persistent);
+        assert!(rules_in(&include).contains_key("dyn-a"));
+
+        // A delete is asked for, so it removes the workspace it is run on.
+        assert!(delete(&client, 'a').unwrap());
+        assert!(fake.world().named("dyn-a").is_none());
     }
 
     #[test]

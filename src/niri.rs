@@ -793,7 +793,10 @@ impl<C: NiriClient> cleanup::Source for Cleanup<C> {
         removable_workspaces(&mut self.0, prefix)
     }
 
-    fn remove(&mut self, _prefix: &str, workspace: &Removable) -> anyhow::Result<bool> {
+    fn remove(&mut self, prefix: &str, workspace: &Removable) -> anyhow::Result<bool> {
+        if !removable_workspaces(&mut self.0, prefix)?.contains(workspace) {
+            return Ok(false);
+        }
         send_action_with(
             &mut self.0,
             Action::UnsetWorkspaceName {
@@ -2234,23 +2237,47 @@ mod tests {
 
         let workspaces = vec![occupied, focused, active, empty, non_dyn];
         let windows = vec![test_window(100, 1, "firefox")];
-        let client = MockClient::new(vec![
-            Response::Workspaces(workspaces.clone()),
-            Response::Windows(windows.clone()),
-            Response::Workspaces(workspaces),
-            Response::Windows(windows),
-            Response::Handled,
-        ]);
+        // Two listings, and one more right before the removal.
+        let mut responses: Vec<Response> = (0..3)
+            .flat_map(|_| {
+                [
+                    Response::Workspaces(workspaces.clone()),
+                    Response::Windows(windows.clone()),
+                ]
+            })
+            .collect();
+        responses.push(Response::Handled);
 
-        let client = clean_up(client, &[]);
+        let client = clean_up(MockClient::new(responses), &[]);
 
-        assert_eq!(client.sent.len(), 5);
+        assert_eq!(client.sent.len(), 7);
         assert!(matches!(
-            &client.sent[4],
+            &client.sent[6],
             Request::Action(Action::UnsetWorkspaceName {
                 reference: Some(WorkspaceReferenceArg::Name(n)),
             }) if n == "dyn-d"
         ));
+    }
+
+    #[test]
+    fn cleanup_keeps_a_workspace_used_since_it_was_listed() {
+        let empty = test_workspace(4, Some("dyn-d"), false);
+        let focused = test_workspace(4, Some("dyn-d"), true);
+        let window = test_window(100, 4, "firefox");
+        for (workspace, windows) in [(focused, vec![]), (empty.clone(), vec![window])] {
+            let client = MockClient::new(vec![
+                Response::Workspaces(vec![empty.clone()]),
+                Response::Windows(vec![]),
+                Response::Workspaces(vec![empty.clone()]),
+                Response::Windows(vec![]),
+                Response::Workspaces(vec![workspace]),
+                Response::Windows(windows),
+            ]);
+
+            let client = clean_up(client, &["h"]);
+
+            assert_eq!(client.sent.len(), 6, "neither unset nor hooks");
+        }
     }
 
     fn spawned_command(request: &Request) -> Option<&[String]> {
@@ -2269,18 +2296,22 @@ mod tests {
         let client = MockClient::new(vec![
             Response::Workspaces(empty.clone()),
             Response::Windows(vec![]),
-            Response::Workspaces(empty),
+            Response::Workspaces(empty.clone()),
+            Response::Windows(vec![]),
+            Response::Workspaces(empty.clone()),
             Response::Windows(vec![]),
             Response::Handled,
             Response::Handled,
+            Response::Workspaces(empty),
+            Response::Windows(vec![]),
             Response::Handled,
             Response::Handled,
         ]);
 
         let client = clean_up(client, &["h"]);
 
-        assert_eq!(client.sent.len(), 8);
-        for (unset, spawn, name, key) in [(4, 5, "dyn-d", "d"), (6, 7, "dyn-e Notes", "e")] {
+        assert_eq!(client.sent.len(), 12);
+        for (unset, spawn, name, key) in [(6, 7, "dyn-d", "d"), (10, 11, "dyn-e Notes", "e")] {
             assert!(matches!(
                 &client.sent[unset],
                 Request::Action(Action::UnsetWorkspaceName {

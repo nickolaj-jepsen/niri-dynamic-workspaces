@@ -53,8 +53,9 @@ pub trait Source {
     /// output.
     fn removable(&mut self, prefix: &str) -> anyhow::Result<Vec<Removable>>;
 
-    /// Remove `workspace` and forget what is recorded for it. Returns
-    /// whether it did: `false` when something else removed it first.
+    /// Remove `workspace`, if it is still as it was listed, and forget what
+    /// is recorded for it. Returns whether it did: `false` when something else
+    /// removed it first or it was used again.
     fn remove(&mut self, prefix: &str, workspace: &Removable) -> anyhow::Result<bool>;
 
     /// Launch `argv` through the compositor.
@@ -143,7 +144,8 @@ pub fn pass(
     thread::sleep(confirm_delay);
 
     for ws in removable()? {
-        if !candidates.contains(&ws.id) {
+        // Removing the ones before it took time, so the spares are asked again.
+        if !candidates.contains(&ws.id) || spares.is_spared(ws.id) {
             continue;
         }
         match source.remove(&config.prefix, &ws) {
@@ -354,6 +356,7 @@ mod tests {
         /// Keys that fail to be removed, and that something else removed.
         stuck: &'static str,
         gone: &'static str,
+        on_remove: Option<&'a dyn Fn()>,
         removed: String,
         spawned: Vec<Vec<String>>,
     }
@@ -378,6 +381,9 @@ mod tests {
                 return Ok(false);
             }
             self.removed.push(ws.key);
+            if let Some(on_remove) = self.on_remove {
+                on_remove();
+            }
             Ok(true)
         }
 
@@ -543,6 +549,19 @@ mod tests {
         };
         clean_up(&mut fake, &spares);
         assert_eq!(fake.removed, "");
+    }
+
+    #[test]
+    fn pass_honours_a_spare_that_starts_while_it_removes() {
+        let spares = Spares::new();
+        let open_overlay = || spares.set_overlay_origin(Some(2));
+        let mut fake = Fake {
+            listings: vec![workspaces("abc"), workspaces("abc")],
+            on_remove: Some(&open_overlay),
+            ..Fake::default()
+        };
+        clean_up(&mut fake, &spares);
+        assert_eq!(fake.removed, "ac");
     }
 
     #[test]
