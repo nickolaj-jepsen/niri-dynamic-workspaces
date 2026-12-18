@@ -54,7 +54,7 @@ scenarios as arguments to run only those.
 | `daemon` | start the daemon in it, wait until it owns its D-Bus name |
 | `serving` | does the daemon still own its D-Bus name |
 | `config [file]` | replace its `config.toml` with a file, or stdin |
-| `overlay [mode]` | open the overlay in the background, wait until it is mapped |
+| `overlay [args...]` | open the overlay (default `switch`) in the background, wait until it is mapped |
 | `key <char>` | click the card for `a`-`z` / `0`-`9` |
 | `hover <char>` | move the pointer onto that card, which previews it |
 | `static <i> [n]` | click the `i`-th of `n` cards (default 1) in the static row |

@@ -20,7 +20,7 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use crate::actions::CreateRequest;
+use crate::actions::{CreateRequest, Question};
 use crate::backend;
 use crate::config::ResolvedConfig;
 
@@ -29,6 +29,7 @@ use keys::KeyVariant;
 use metrics::{apply_scaled_css, find_monitor_for_output, KeyboardMetrics};
 use picker::{create_from_template, show_template_picker};
 pub use theme::install_base as install_base_styles;
+use variables::show_variable_input;
 
 /// Extract the output name of the focused workspace from a pre-fetched list.
 fn focused_output_from(workspaces: &[backend::Workspace]) -> Option<String> {
@@ -150,8 +151,38 @@ impl Mode {
         }
     }
 
-    pub fn from_window(window: &gtk4::Window) -> Option<Self> {
+    fn from_window(window: &gtk4::Window) -> Option<Self> {
         Self::from_widget_name(window.widget_name().as_str())
+    }
+}
+
+/// What an overlay opens on.
+pub enum View {
+    /// The keyboard of workspaces.
+    Grid(Mode),
+    /// The picker or form of `switch KEY --ask`.
+    Ask(Box<Ask>),
+}
+
+pub struct Ask {
+    /// Key of the workspace to create.
+    pub ch: char,
+    pub question: Question,
+    /// Replaces the template's title.
+    pub title: Option<String>,
+}
+
+impl View {
+    fn widget_name(&self) -> String {
+        match self {
+            Self::Grid(mode) => mode.widget_name().to_owned(),
+            Self::Ask(ask) => format!("ask-{}", ask.ch),
+        }
+    }
+
+    /// Whether the overlay in `window` shows this view, or one it led to.
+    pub fn is_shown_in(&self, window: &gtk4::Window) -> bool {
+        window.widget_name() == self.widget_name()
     }
 }
 
@@ -229,6 +260,18 @@ struct OverlaySession {
     delete_armed: Cell<Option<char>>,
     /// Config and theme problems, shown on a line under the hints.
     problems: Vec<String>,
+    /// Opened by `switch KEY --ask`, so there is no grid to go back to.
+    asked: bool,
+    /// The `--title` of that command.
+    title: Option<String>,
+}
+
+/// What opened the variable form, where Escape returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    Picker,
+    /// The view the overlay opened on: the grid, or nothing with `--ask`.
+    Start,
 }
 
 #[derive(Clone)]
@@ -253,7 +296,7 @@ impl ActionContext {
 
 // --- UI construction ---
 
-pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, mode: Mode) {
+pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, view: &View) {
     let window = ApplicationWindow::builder().application(app).build();
     window.remove_css_class("background");
     window.init_layer_shell();
@@ -288,6 +331,11 @@ pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, mode: Mode
             .map(ToString::to_string)
             .chain(theme_warnings)
             .collect(),
+        asked: matches!(view, View::Ask(_)),
+        title: match view {
+            View::Grid(_) => None,
+            View::Ask(ask) => ask.title.clone(),
+        },
     });
 
     // Arm hover-preview after the first real mouse movement so that a cursor
@@ -305,11 +353,19 @@ pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, mode: Mode
         window.add_controller(motion);
     }
 
-    // On a failed listing populate_overlay fetches again and shows why.
-    let grid = workspaces
-        .ok()
-        .and_then(|workspaces| fetch_grid(config, Some(workspaces)).ok());
-    populate_overlay(&window, &session, mode, grid);
+    match view {
+        View::Grid(mode) => {
+            // On a failed listing populate_overlay fetches again and shows why.
+            let grid = workspaces
+                .ok()
+                .and_then(|workspaces| fetch_grid(config, Some(workspaces)).ok());
+            populate_overlay(&window, &session, *mode, grid);
+        }
+        View::Ask(ask) => {
+            window.set_widget_name(&view.widget_name());
+            show_question(&window, &session, ask, focused_output.clone());
+        }
+    }
     free_on_close(&window);
     connect_session_close(&window, &session);
     follow_compositor(&window, session, focused_output);
@@ -319,6 +375,33 @@ pub fn build_ui(app: &gtk4::Application, config: &Rc<ResolvedConfig>, mode: Mode
     }
 
     window.present();
+}
+
+/// Show the picker or form of `switch KEY --ask`, as the grid would for that key.
+fn show_question(
+    window: &ApplicationWindow,
+    session: &Rc<OverlaySession>,
+    ask: &Ask,
+    focused_output: Option<String>,
+) {
+    set_mode_class(window, Mode::Normal);
+    // Each view brings its own error line.
+    let (error_label, error_revealer) = create_error_revealer();
+    let ctx = ActionContext {
+        mode: Mode::Normal,
+        window: window.clone(),
+        error_label,
+        error_revealer,
+        session: session.clone(),
+        keyboard_infos: Rc::default(),
+        focused_output,
+    };
+    match &ask.question {
+        Question::Template => show_template_picker(ask.ch, &ctx),
+        Question::Variables { template, given } => {
+            show_variable_input(template, given, ask.ch, &ctx, Opener::Start);
+        }
+    }
 }
 
 /// Follow compositor state while the overlay is open: a background thread
@@ -700,6 +783,15 @@ fn fetch_grid(
     Ok(GridModel::new(&workspaces, &windows, scratchpads, config))
 }
 
+/// Put the mode's widget name on `window` as a CSS class too, so themes can
+/// style per mode (`window.mode-delete`).
+fn set_mode_class(window: &ApplicationWindow, mode: Mode) {
+    for m in Mode::all() {
+        window.remove_css_class(m.widget_name());
+    }
+    window.add_css_class(mode.widget_name());
+}
+
 /// Build (or rebuild) the overlay content for `mode` inside an existing window.
 ///
 /// Renders `grid`, or fetches one when it is `None`; a failed fetch renders
@@ -717,11 +809,7 @@ fn populate_overlay(
     let config = &session.config;
     session.in_subview.set(false);
     window.set_widget_name(mode.widget_name());
-    // Same strings as CSS classes, so themes can style per mode (`window.mode-delete`).
-    for m in Mode::all() {
-        window.remove_css_class(m.widget_name());
-    }
-    window.add_css_class(mode.widget_name());
+    set_mode_class(window, mode);
     remove_app_controllers(window);
 
     let container = GtkBox::builder()
@@ -807,6 +895,19 @@ fn populate_overlay(
         show_error(&ctx, &format!("Failed: {e}"));
     }
     *session.grid.borrow_mut() = Some(grid);
+}
+
+/// Leave a sub-view for the grid, or close when `--ask` opened it without one.
+fn leave_subview(ctx: &ActionContext) {
+    if ctx.session.asked {
+        ctx.window.close();
+        return;
+    }
+    // Deferred: the rebuild removes the running controller.
+    let ctx = ctx.clone();
+    glib::idle_add_local_once(move || {
+        populate_overlay(&ctx.window, &ctx.session, Mode::Normal, None);
+    });
 }
 
 /// Switch to (or create) the workspace for `ch` and close the overlay on success.
@@ -945,7 +1046,7 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
                 }
             }
             if let Some(template) = config.template_for(ch).filter(|_| is_uncreated) {
-                create_from_template(Some(template), ch, ctx);
+                create_from_template(Some(template), ch, ctx, Opener::Start);
                 return;
             }
             if is_uncreated && config.should_show_templates(ch) {

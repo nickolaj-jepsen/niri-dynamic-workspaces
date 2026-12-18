@@ -26,9 +26,9 @@ use super::metrics::{apply_scaled_css, KeyboardMetrics};
 use super::picker::show_template_picker;
 use super::{
     attach_close_on_backdrop_click, build_hint_footer, create_error_revealer,
-    format_workspace_display, matches_close_keybind, new_key_controller, populate_overlay,
+    format_workspace_display, leave_subview, matches_close_keybind, new_key_controller,
     remove_app_controllers, scroll_to_child, show_error, switch_and_close, wrap_in_backdrop,
-    wrap_index, ActionContext, Mode,
+    wrap_index, ActionContext, Opener,
 };
 
 /// Filter `options` by fuzzy-matching against `query`, returning indices sorted
@@ -161,6 +161,28 @@ impl VariableWidget {
             }
         }
     }
+}
+
+/// `options`, led by the value `given` for the variable when it is none of
+/// them but Enter would take it typed: the match it may have among the others
+/// must not replace it.
+fn offer_given(mut options: Vec<String>, given: &str, unmatched: Unmatched) -> Vec<String> {
+    match select_value(None, given, unmatched) {
+        Ok(value) if !options.contains(&value) => options.insert(0, value),
+        _ => {}
+    }
+    options
+}
+
+/// The matches for the value `given` for the variable, with the option it
+/// names first: fuzzy matching can rank a longer one as high.
+fn given_matches(given: &str, options: &[String]) -> Vec<usize> {
+    let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+    let mut hits = fuzzy_filter(given, options, &mut matcher);
+    if let Some(at) = hits.iter().position(|&i| options[i] == given) {
+        hits[..=at].rotate_right(1);
+    }
+    hits
 }
 
 /// Text for the row under the match list: what Enter does when nothing
@@ -440,7 +462,8 @@ fn resolve_select_options(source: &Select, cancel: &AtomicBool) -> Result<Vec<St
     }
 }
 
-/// Build the widget for a resolved option list inside `row` (fuzzy select,
+/// Build the widget for a resolved option list inside `row`, starting from the
+/// value `given` for the variable (fuzzy select,
 /// or a text entry when no options were produced; a `dir` source still only
 /// takes a directory there).
 fn build_resolved_select(
@@ -449,11 +472,13 @@ fn build_resolved_select(
     var_name: &str,
     metrics: &KeyboardMetrics,
     unmatched: Unmatched,
+    given: &str,
 ) -> VariableWidget {
     if options.is_empty() {
         let is_dir = unmatched == Unmatched::UseDir;
         let entry = Entry::builder()
             .css_classes(["variable-entry"])
+            .text(given)
             .placeholder_text(if is_dir {
                 "No directories found, type a path"
             } else {
@@ -467,7 +492,8 @@ fn build_resolved_select(
             VariableWidget::Text(entry)
         }
     } else {
-        build_fuzzy_select(row, options, metrics, unmatched)
+        let options = offer_given(options.to_vec(), given, unmatched);
+        build_fuzzy_select(row, options, metrics, unmatched, given)
     }
 }
 
@@ -510,7 +536,8 @@ fn spawn_select_resolution(
         });
         let had_focus = placeholder.has_focus();
         row.remove(&placeholder);
-        let widget = build_resolved_select(&row, &options, &var_name, &metrics, unmatched);
+        let given = placeholder.text();
+        let widget = build_resolved_select(&row, &options, &var_name, &metrics, unmatched, &given);
         if had_focus {
             widget.grab_focus();
         }
@@ -520,12 +547,14 @@ fn spawn_select_resolution(
 
 fn build_fuzzy_select(
     row: &GtkBox,
-    options: &[String],
+    options: Vec<String>,
     metrics: &KeyboardMetrics,
     unmatched: Unmatched,
+    given: &str,
 ) -> VariableWidget {
     let search_entry = Entry::builder()
         .css_classes(["variable-entry"])
+        .text(given)
         .placeholder_text("Type to filter\u{2026}")
         .build();
     row.append(&search_entry);
@@ -568,8 +597,8 @@ fn build_fuzzy_select(
         .build();
     row.append(&scrolled);
 
-    let options: Rc<Vec<String>> = Rc::new(options.to_vec());
-    let filtered = Rc::new(RefCell::new((0..options.len()).collect::<Vec<usize>>()));
+    let filtered = Rc::new(RefCell::new(given_matches(given, &options)));
+    let options = Rc::new(options);
     let selected = Rc::new(Cell::new(0_usize));
     let rows = Rc::new(rows);
     render_fuzzy_rows(
@@ -632,13 +661,15 @@ fn build_fuzzy_select(
     })
 }
 
-/// Build one labeled variable row inside `form` and return its value slot.
+/// Build one labeled variable row inside `form`, holding the value `given` for
+/// it (empty for none), and return its value slot.
 ///
 /// Static sources build synchronously; command/dir sources can be slow, so
 /// they show a placeholder and resolve off-thread (the slot is swapped in
 /// place once resolution finishes; see [`spawn_select_resolution`]).
 fn build_variable_row(
     var: &TemplateVariable,
+    given: &str,
     form: &GtkBox,
     metrics: &KeyboardMetrics,
     ctx: &ActionContext,
@@ -662,17 +693,19 @@ fn build_variable_row(
         VariableType::Text => {
             let entry = Entry::builder()
                 .css_classes(["variable-entry"])
+                .text(given)
                 .placeholder_text(&var.name)
                 .build();
             row.append(&entry);
             VariableWidget::Text(entry)
         }
         VariableType::Select(Select::Options(opts)) => {
-            build_resolved_select(&row, opts, &var.name, metrics, Unmatched::Reject)
+            build_resolved_select(&row, opts, &var.name, metrics, Unmatched::Reject, given)
         }
         VariableType::Select(source) => {
             let placeholder = Entry::builder()
                 .css_classes(["variable-entry", "loading"])
+                .text(given)
                 .placeholder_text("Loading\u{2026}")
                 .editable(false)
                 .build();
@@ -700,7 +733,15 @@ fn build_variable_row(
     slot
 }
 
-pub(super) fn show_variable_input(template: &Template, ch: char, ctx: &ActionContext) {
+/// Show the form for `template`'s variables, with the values `given` for some
+/// of them filled in.
+pub(super) fn show_variable_input(
+    template: &Template,
+    given: &HashMap<String, String>,
+    ch: char,
+    ctx: &ActionContext,
+    opener: Opener,
+) {
     let window = &ctx.window;
     ctx.session.in_subview.set(true);
     remove_app_controllers(window);
@@ -760,25 +801,35 @@ pub(super) fn show_variable_input(template: &Template, ch: char, ctx: &ActionCon
     let widgets: Vec<Rc<RefCell<VariableWidget>>> = template
         .variables
         .iter()
-        .map(|var| build_variable_row(var, &form, &metrics, &var_ctx, &cancel))
+        .map(|var| {
+            let given = given.get(&var.name).map_or("", String::as_str);
+            build_variable_row(var, given, &form, &metrics, &var_ctx, &cancel)
+        })
         .collect();
     container.append(&form);
 
     container.append(&error_revealer);
 
+    let escape_hint = if opener == Opener::Start && ctx.session.asked {
+        "Escape close"
+    } else {
+        "Escape back"
+    };
     container.append(&build_hint_footer(
         &metrics,
-        &["Enter create", "\u{2191}\u{2193} navigate", "Escape back"],
+        &["Enter create", "\u{2191}\u{2193} navigate", escape_hint],
     ));
 
     wrap_in_backdrop(window, &container);
 
-    // Focus the first widget
-    if let Some(first) = widgets.first() {
-        first.borrow().grab_focus();
+    // Focus the first variable left to fill in
+    let mut variables = template.variables.iter();
+    let first = variables.position(|var| !given.contains_key(&var.name));
+    if let Some(widget) = widgets.get(first.unwrap_or(0)) {
+        widget.borrow().grab_focus();
     }
 
-    attach_variable_input_key_handler(&var_ctx, ch, &widgets, template, cancel);
+    attach_variable_input_key_handler(&var_ctx, ch, &widgets, template, opener, cancel);
     attach_close_on_backdrop_click(window, &container);
 }
 
@@ -787,6 +838,7 @@ fn attach_variable_input_key_handler(
     ch: char,
     widgets: &[Rc<RefCell<VariableWidget>>],
     template: &Template,
+    opener: Opener,
     cancel: Arc<AtomicBool>,
 ) {
     let key_ctx = ctx.clone();
@@ -803,16 +855,13 @@ fn attach_variable_input_key_handler(
         if matches_close_keybind(&event, &close_keybinds) {
             key_ctx.session.held_key.hold(keycode);
             cancel.store(true, Ordering::Relaxed);
-            let ctx_clone = key_ctx.clone();
-            // A key with its own template opens the form straight from the keyboard.
-            let from_keyboard = key_ctx.session.config.template_for(ch).is_some();
-            glib::idle_add_local_once(move || {
-                if from_keyboard {
-                    populate_overlay(&ctx_clone.window, &ctx_clone.session, Mode::Normal, None);
-                } else {
-                    show_template_picker(ch, &ctx_clone);
+            match opener {
+                Opener::Start => leave_subview(&key_ctx),
+                Opener::Picker => {
+                    let ctx = key_ctx.clone();
+                    glib::idle_add_local_once(move || show_template_picker(ch, &ctx));
                 }
-            });
+            }
             return Propagation::Stop;
         }
 
@@ -841,8 +890,13 @@ fn attach_variable_input_key_handler(
                     }
                 }
             }
-            let config = &key_ctx.session.config;
-            let request = CreateRequest::from_template(config, ch, Some(&template), values, None);
+            let request = CreateRequest::from_template(
+                &key_ctx.session.config,
+                ch,
+                Some(&template),
+                values,
+                key_ctx.session.title.as_deref(),
+            );
             switch_and_close(ch, &request, &key_ctx);
             return Propagation::Stop;
         }
@@ -915,6 +969,40 @@ mod tests {
             fuzzy_hint(MAX_VISIBLE_OPTIONS + 3, Unmatched::Reject).as_deref(),
             Some("\u{2026} and 3 more, keep typing to narrow")
         );
+    }
+
+    // --- given values ---
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn given_matches_put_the_named_option_first() {
+        let options = strings(&["develop", "main", "dev", "dev-2"]);
+        let hits = given_matches("dev", &options);
+        assert_eq!(hits[0], 2);
+        assert_eq!(hits.len(), 3, "the other matches stay");
+        // One that names none is only a search.
+        assert_eq!(given_matches("mai", &options), [1]);
+        assert_eq!(given_matches("", &options), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn offer_given_adds_a_value_enter_would_take() {
+        let offer =
+            |options: &[&str], given, unmatched| offer_given(strings(options), given, unmatched);
+        assert_eq!(
+            offer(&["main"], "ma", Unmatched::UseText),
+            ["ma", "main"],
+            "not replaced by its match"
+        );
+        assert_eq!(offer(&["main"], "main", Unmatched::UseText), ["main"]);
+        assert_eq!(offer(&["main"], "", Unmatched::UseText), ["main"]);
+        assert_eq!(offer(&["main"], "ma", Unmatched::Reject), ["main"]);
+        let tmp = std::env::temp_dir().display().to_string();
+        assert_eq!(offer(&["/a"], &tmp, Unmatched::UseDir), [&tmp, "/a"]);
+        assert_eq!(offer(&["/a"], "/nope/x", Unmatched::UseDir), ["/a"]);
     }
 
     // --- select_value ---

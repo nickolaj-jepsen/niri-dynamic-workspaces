@@ -69,6 +69,10 @@ enum Command {
         key: Option<char>,
         #[command(flatten)]
         create: CreateArgs,
+        /// Open the overlay on what a new workspace still needs: its
+        /// template's variables, or which template to use
+        #[arg(long, requires = "key")]
+        ask: bool,
         /// Move the workspace onto the focused monitor before switching to it
         #[arg(long, requires = "key")]
         here: bool,
@@ -145,6 +149,8 @@ fn parse_var(s: &str) -> Result<(String, String), String> {
 #[derive(Default)]
 struct DirectOptions {
     create: CreateArgs,
+    /// `switch --ask`
+    ask: bool,
     /// `switch --here`
     here: bool,
     /// `move-window --no-follow`
@@ -154,8 +160,11 @@ struct DirectOptions {
 impl DirectOptions {
     fn of(command: Option<&Command>) -> Self {
         match command {
-            Some(Command::Switch { create, here, .. }) => Self {
+            Some(Command::Switch {
+                create, ask, here, ..
+            }) => Self {
                 create: create.clone(),
+                ask: *ask,
                 here: *here,
                 ..Self::default()
             },
@@ -326,6 +335,59 @@ fn act_on_scratchpad(
     }
 }
 
+/// `switch KEY` for a dynamic workspace.
+fn switch_dynamic(
+    app: &gtk4::Application,
+    cmdline: &ApplicationCommandLine,
+    cfg: config::ResolvedConfig,
+    ch: char,
+    options: &DirectOptions,
+) -> anyhow::Result<()> {
+    let create = &options.create;
+    let prefix = &cfg.workspace_prefix;
+    if options.here {
+        backend::current().move_workspace_to_focused_output(prefix, ch)?;
+    }
+    // An existing workspace needs no template variables and asks nothing;
+    // checked only then, so a plain switch keeps its IPC sequence.
+    let needs_lookup = options.ask || create.is_set() || cfg.template_for(ch).is_some();
+    if needs_lookup && backend::current().dynamic_workspace_exists(prefix, ch)? {
+        let ws_name = config::workspace_name(prefix, ch);
+        if create.is_set() {
+            report(
+                cmdline,
+                &format!(
+                    "note: {ws_name} exists; --template, --var and --title only \
+                     apply when it is created"
+                ),
+            );
+        }
+        let request = actions::CreateRequest {
+            ws_name,
+            ..Default::default()
+        };
+        return actions::switch_workspace(app, &cfg, ch, &request);
+    }
+    let template = create.template.as_deref();
+    if options.ask {
+        if let Some(question) = actions::open_question(&cfg, ch, template, &create.vars)? {
+            let title = create.title.clone();
+            let view = ui::View::Ask(Box::new(ui::Ask {
+                ch,
+                question,
+                title,
+            }));
+            if !close_overlay(app, &view) {
+                ui::build_ui(app, &Rc::new(cfg), &view);
+            }
+            return Ok(());
+        }
+    }
+    let title = create.title.as_deref();
+    let request = actions::resolve_create_request(&cfg, ch, template, &create.vars, title)?;
+    actions::switch_workspace(app, &cfg, ch, &request)
+}
+
 fn handle_direct_action(
     app: &gtk4::Application,
     cmdline: &ApplicationCommandLine,
@@ -381,44 +443,7 @@ fn handle_direct_action(
 
     let ws_name = config::workspace_name(&cfg.workspace_prefix, ch);
     match mode {
-        ui::Mode::Normal => {
-            if options.here {
-                backend::current().move_workspace_to_focused_output(&cfg.workspace_prefix, ch)?;
-            }
-            // An existing workspace needs no template variables; checked only
-            // then, so a plain switch keeps its IPC sequence.
-            let from_template = create.is_set() || cfg.template_for(ch).is_some();
-            if from_template
-                && backend::current().dynamic_workspace_exists(&cfg.workspace_prefix, ch)?
-            {
-                if create.is_set() {
-                    report(
-                        cmdline,
-                        &format!(
-                            "note: {ws_name} exists; --template, --var and --title only \
-                             apply when it is created"
-                        ),
-                    );
-                }
-                return actions::switch_workspace(
-                    app,
-                    &cfg,
-                    ch,
-                    &actions::CreateRequest {
-                        ws_name,
-                        ..Default::default()
-                    },
-                );
-            }
-            let request = actions::resolve_create_request(
-                &cfg,
-                ch,
-                create.template.as_deref(),
-                &create.vars,
-                create.title.as_deref(),
-            )?;
-            actions::switch_workspace(app, &cfg, ch, &request)
-        }
+        ui::Mode::Normal => switch_dynamic(app, cmdline, cfg, ch, options),
         ui::Mode::Delete => {
             let cmdline = cmdline.clone();
             actions::delete_workspace(app, &cfg, ch, move |result| {
@@ -431,25 +456,33 @@ fn handle_direct_action(
     }
 }
 
+/// Close the open overlay, if any; returns whether it showed `view`, which
+/// the same command then closes instead of opening again.
+fn close_overlay(app: &gtk4::Application, view: &ui::View) -> bool {
+    let Some(window) = app.active_window() else {
+        return false;
+    };
+    let same = view.is_shown_in(&window);
+    window.close();
+    same
+}
+
 fn handle_overlay(
     app: &gtk4::Application,
     cmdline: &ApplicationCommandLine,
     cli: &Cli,
     mode: ui::Mode,
 ) {
-    if let Some(window) = app.active_window() {
-        let same_mode = ui::Mode::from_window(&window) == Some(mode);
-        window.close();
-        if same_mode {
-            return;
-        }
+    let view = ui::View::Grid(mode);
+    if close_overlay(app, &view) {
+        return;
     }
 
     let cfg = Rc::new(config::load_config(cli.config.as_deref()));
     for d in &cfg.diagnostics {
         report(cmdline, &d.to_string());
     }
-    ui::build_ui(app, &cfg, mode);
+    ui::build_ui(app, &cfg, &view);
 }
 
 fn main() -> glib::ExitCode {
@@ -662,6 +695,7 @@ mod tests {
             &["--template", "dev"][..],
             &["--var", "a=b"],
             &["--title", "Notes"],
+            &["--ask"],
         ] {
             let args = ["ndw", "switch"].iter().chain(flag);
             let Err(e) = Cli::try_parse_from(args) else {
@@ -691,6 +725,18 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn cli_ask_parses_next_to_the_create_flags() {
+        let args = ["ndw", "switch", "p", "--ask", "--template", "dev"];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let options = DirectOptions::of(cli.command.as_ref());
+        assert!(options.ask);
+        assert_eq!(options.create.template.as_deref(), Some("dev"));
+        // On its own it creates nothing different, so a pinned key takes it.
+        let cli = Cli::try_parse_from(["ndw", "switch", "p", "--ask"]).unwrap();
+        assert!(!DirectOptions::of(cli.command.as_ref()).create.is_set());
     }
 
     #[test]

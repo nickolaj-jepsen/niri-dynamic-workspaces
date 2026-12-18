@@ -187,6 +187,7 @@ umbriel_scenarios=(
     own_workspaces_are_not_deletable
     empty_scratchpad_opens_over_a_window
     scratchpad_key_undoes_the_preview
+    ask_form_takes_the_keyboard
     daemon_starts_without_an_output
     hook_output_is_discarded
 )
@@ -201,10 +202,10 @@ next_output() {
     umbriel msg output-focus-next && within 5 output_is_not "$from"
 }
 pad_holds() { windows --arg app "$1" 'any(.[]; .app_id == $app and .scratchpad != "")' >/dev/null; }
-# open_overlay <mode>: wtype keeps a keyboard on the seat while GTK binds it.
+# open_overlay <args...>: wtype keeps a keyboard on the seat while GTK binds it.
 open_overlay() {
     wtype -k F24 -s 20000 & keyboard=$!
-    wm_app "$1" & overlay=$!
+    wm_app "$@" & overlay=$!
     within 5 layer_focused
 }
 press() { wtype -s 100 "$1" -s 100 && within 5 process_exited "$overlay"; }
@@ -339,6 +340,18 @@ scenario_scratchpad_key_undoes_the_preview() {
     done
     focused_key_is a && press t || return 1
     within 5 pad_shown true && focused_key_is b && within 5 pad_has_keyboard
+}
+
+scenario_ask_form_takes_the_keyboard() {
+    configure <<'CONFIG' || return 1
+[template.note]
+programs = ["true"]
+[template.note.variables.topic]
+name = "Topic"
+CONFIG
+    open_overlay switch p --ask --template note || return 1
+    wtype -s 100 groceries -k Return -s 100 && within 5 process_exited "$overlay" || return 1
+    focused_key_is p && within 5 hooks_got created 'dyn-p groceries'
 }
 
 scenario_daemon_starts_without_an_output() {

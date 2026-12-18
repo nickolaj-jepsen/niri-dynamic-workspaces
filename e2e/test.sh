@@ -726,6 +726,79 @@ test_cli_switch_bound_template() {
     "$h" app switch n && until_true focused_is "dyn-n Notes" && "$h" app switch g
 }
 
+# add_ask_template: ask has one variable with options, one free; its hook leaves ask-<branch>-<project>.
+add_ask_template() {
+    add_config <<'EOF'
+[template.ask]
+programs = ["true"]
+title = "{{project}}"
+on_create = ['touch "$XDG_CONFIG_HOME/ask-$NDW_VAR_BRANCH-$NDW_VAR_PROJECT"']
+
+[template.ask.variables.branch]
+name = "Branch"
+type = "options"
+options = ["dev-old", "develop", "dev"]
+
+[template.ask.variables.project]
+name = "Project"
+EOF
+}
+
+# The given value wins over the options it also matches, and the focus is on the one left out.
+test_cli_switch_ask_fills_in_the_rest() {
+    add_ask_template && "$h" overlay switch p --ask --template ask --var branch=dev || return 1
+    "$h" type proj && "$h" type -k Return && "$h" closed || return 1
+    until_true focused_is "dyn-p proj" && until_true has_mark "ask-dev-proj" || return 1
+    "$h" overlay switch q --ask --template ask --var project=x --title Mine || return 1
+    "$h" type develop && "$h" type -k Return && "$h" closed || return 1
+    until_true focused_is "dyn-q Mine" && until_true has_mark "ask-develop-x"
+}
+
+test_cli_switch_ask_skips_the_overlay() {
+    local err status
+    add_bound_templates || return 1
+    # Everything given, no variables, and nothing to pick for an unbound key.
+    "$h" app switch g --ask --var path=proj && until_true focused_is "dyn-g proj" || return 1
+    "$h" app switch n --ask && until_true focused_is "dyn-n Notes" || return 1
+    "$h" app switch a --ask --title Plain && until_true focused_is "dyn-a Plain" || return 1
+    # It exists, so its template asks nothing.
+    "$h" app switch g --ask && until_true focused_is "dyn-g proj" && "$h" closed || return 1
+    add_config <<<$'[workspace.q]\nstatic = "mail"'
+    err=$("$h" app switch q --ask --template notes 2>&1 >/dev/null)
+    status=$?
+    [[ $status == 1 && $err == *"pinned to static workspace 'mail'"* ]] || return 1
+    err=$("$h" app switch r --ask --template nope 2>&1 >/dev/null)
+    status=$?
+    [[ $status == 1 && $err == *"unknown template 'nope'"* ]] && "$h" closed
+}
+
+test_cli_switch_ask_escape_closes() {
+    add_bound_templates && "$h" app switch a && "$h" overlay switch g --ask || return 1
+    "$h" type -k Escape && "$h" closed && no_ws dyn-g && focused_is dyn-a
+}
+
+test_cli_switch_ask_picks_a_template() {
+    add_select_template text "" && "$h" overlay switch 5 --ask --title Mine || return 1
+    # The form goes back to the picker that opened it, and the picker closes.
+    "$h" type d && "$h" type -k Escape || return 1
+    sleep 0.5 # as in overlay_bound_template_form
+    "$h" open && "$h" type -k Escape && "$h" closed && no_ws dyn-5 || return 1
+    "$h" overlay switch 5 --ask --title Mine && "$h" type d || return 1
+    "$h" type main && "$h" type -k Return && "$h" closed && until_true focused_is "dyn-5 Mine" || return 1
+    # Empty takes the title too.
+    "$h" overlay switch 6 --ask --title Bare && "$h" type 1 && "$h" closed || return 1
+    until_true focused_is "dyn-6 Bare"
+}
+
+test_cli_switch_ask_via_daemon() {
+    add_bound_templates && "$h" daemon && "$h" overlay switch g --ask || return 1
+    # Again closes it, like an overlay's own command; another one takes its place.
+    "$h" app switch g --ask && "$h" closed && "$h" overlay switch g --ask || return 1
+    "$h" app switch && sleep 0.5 && "$h" type a && until_true focused_is dyn-a && "$h" closed || return 1
+    "$h" overlay switch g --ask && "$h" type proj && "$h" type -k Return || return 1
+    until_true focused_is "dyn-g proj" && "$h" closed && "$h" serving
+}
+
 test_overlay_bound_template_skips_picker() {
     add_bound_templates && "$h" overlay switch && "$h" key n || return 1
     until_true has_ws "dyn-n Notes" && "$h" closed
@@ -903,6 +976,11 @@ tests=(
     cli_switch_template_with_vars
     cli_switch_title
     cli_switch_bound_template
+    cli_switch_ask_fills_in_the_rest
+    cli_switch_ask_skips_the_overlay
+    cli_switch_ask_escape_closes
+    cli_switch_ask_picks_a_template
+    cli_switch_ask_via_daemon
     overlay_card_click_switches
     overlay_bound_template_skips_picker
     overlay_bound_template_form

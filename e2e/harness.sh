@@ -208,7 +208,7 @@ usage: harness.sh <command>
   daemon           start the daemon in it, wait until it owns its D-Bus name
   serving          does the daemon still own its D-Bus name
   config [file]    replace its config.toml with file, or stdin
-  overlay [mode]   open the overlay in the background, wait until it is mapped
+  overlay [args...]  open the overlay (default: switch) in the background, wait until it is mapped
   key <char>       click the card for a-z / 0-9
   hover <char>     move the pointer onto that card, which previews it
   static <i> [n]   click the i-th of n cards in the static row
@@ -239,7 +239,7 @@ serving) daemon_running ;;
 config)  [[ -f $env_file ]] || die "not started (run '$0 start')"
          # Written aside and renamed, so a running daemon never reads half a file.
          cat "${1:--}" >"$config_file.new" && mv "$config_file.new" "$config_file" ;;
-overlay) in_env "$bin" "${1:-switch}" >>"$run_dir/app.log" 2>&1 &
+overlay) in_env "$bin" "${@:-switch}" >>"$run_dir/app.log" 2>&1 &
          wait_for 15 overlay_open || die "overlay did not open"
          # Mapped is not yet laid out; an early click can miss the widget it aims at.
          sleep 0.5 ;;

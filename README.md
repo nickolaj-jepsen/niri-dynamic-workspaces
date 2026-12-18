@@ -493,16 +493,32 @@ niri-dynamic-workspaces move-window a --no-follow  # send the window, stay where
 # create dyn-p from a template "code" whose variables are project and branch
 niri-dynamic-workspaces switch p --template code --var project=~/dev/app --var branch=main
 niri-dynamic-workspaces switch t --title Notes   # create dyn-t titled "Notes"
+niri-dynamic-workspaces switch p --ask --template code  # fill in project and branch in a form
 ```
 
-A direct `switch` never shows the template picker. `--template NAME` creates
-the workspace from a template, and every variable it declares must be given
-with `--var NAME=VALUE`; a `dir` variable's value may start with `~/`. The title
-comes from the template (see [Templates](#templates)) unless `--title` sets one,
-also without a template; `--title ""` leaves the workspace untitled. A key
-bound to a template (`[workspace.KEY].template`) uses it without `--template`,
-so its variables need `--var` too. The flags only apply when the workspace is
-created: when it exists, `switch` focuses it and says so.
+Without `--ask` (below), a direct `switch` never opens the overlay.
+`--template NAME` creates the workspace from a template, and every variable it
+declares must be given with `--var NAME=VALUE`; a `dir` variable's value may
+start with `~/`. The title comes from the template (see
+[Templates](#templates)) unless `--title` sets one, also without a template;
+`--title ""` leaves the workspace untitled. A key bound to a template
+(`[workspace.KEY].template`) uses it without `--template`, so its variables
+need `--var` too. The flags only apply when the workspace is created: when it
+exists, `switch` focuses it and says so.
+
+`switch KEY --ask` opens the overlay on what is missing instead of failing, so
+one keybind can open a template's form. When the workspace exists it is focused
+without asking. Otherwise the variable form opens for `--template NAME` or the
+key's own template, with the `--var` values filled in, or the template picker
+when the key has neither a template nor programs. With nothing left to ask, the
+workspace is created at once. Escape closes the overlay, as there is no
+keyboard behind it.
+
+```kdl
+binds {
+    Mod+P hotkey-overlay-title="Project Workspace" { spawn "niri-dynamic-workspaces" "switch" "p" "--ask" "--template" "dev"; }
+}
+```
 
 `--here` first moves an existing workspace from another monitor onto the
 focused one, and niri keeps it there from then on. A new workspace is created

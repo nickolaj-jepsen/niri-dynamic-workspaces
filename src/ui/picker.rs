@@ -14,9 +14,9 @@ use super::metrics::{apply_scaled_css, KeyboardMetrics};
 use super::variables::show_variable_input;
 use super::{
     attach_close_on_backdrop_click, build_hint_footer, create_error_revealer, display_key_char,
-    format_workspace_display, matches_close_keybind, new_key_controller, populate_overlay,
+    format_workspace_display, leave_subview, matches_close_keybind, new_key_controller,
     remove_app_controllers, scroll_to_child, switch_and_close, wrap_in_backdrop, wrap_index,
-    ActionContext, Mode,
+    ActionContext, Opener,
 };
 
 /// An option in the template picker: a template, or `None` for the built-in "Empty".
@@ -118,13 +118,23 @@ fn update_selection(option_widgets: &[GtkBox], selected: usize) {
 
 /// Create the workspace for `ch` from `template` (`None`: the "Empty" option),
 /// asking for its variables first if it has any.
-pub(super) fn create_from_template(template: Option<&Template>, ch: char, ctx: &ActionContext) {
+pub(super) fn create_from_template(
+    template: Option<&Template>,
+    ch: char,
+    ctx: &ActionContext,
+    opener: Opener,
+) {
     if let Some(template) = template.filter(|t| !t.variables.is_empty()) {
-        show_variable_input(template, ch, ctx);
+        show_variable_input(template, &HashMap::new(), ch, ctx, opener);
         return;
     }
-    let config = &ctx.session.config;
-    let request = CreateRequest::from_template(config, ch, template, HashMap::new(), None);
+    let request = CreateRequest::from_template(
+        &ctx.session.config,
+        ch,
+        template,
+        HashMap::new(),
+        ctx.session.title.as_deref(),
+    );
     switch_and_close(ch, &request, ctx);
 }
 
@@ -196,7 +206,7 @@ pub(super) fn show_template_picker(ch: char, ctx: &ActionContext) {
         let click_options = options.clone();
         let click = GestureClick::new();
         click.connect_released(move |_, _, _, _| {
-            create_from_template(click_options[i].0.as_ref(), ch, &click_ctx);
+            create_from_template(click_options[i].0.as_ref(), ch, &click_ctx, Opener::Picker);
         });
         widget.add_controller(click);
     }
@@ -259,13 +269,10 @@ fn attach_template_key_handler(
         let Some(event) = keys::current_key_event(ctrl) else {
             return Propagation::Proceed;
         };
-        // Close keybinds / Escape → go back to main view
+        // Close keybinds / Escape → go back to main view, if there was one
         if matches_close_keybind(&event, &close_keybinds) {
             key_ctx.session.held_key.hold(keycode);
-            let ctx = key_ctx.clone();
-            glib::idle_add_local_once(move || {
-                populate_overlay(&ctx.window, &ctx.session, Mode::Normal, None);
-            });
+            leave_subview(&key_ctx);
             return Propagation::Stop;
         }
 
@@ -284,7 +291,7 @@ fn attach_template_key_handler(
         if key == gdk4::Key::Return || key == gdk4::Key::KP_Enter {
             key_ctx.session.held_key.hold(keycode);
             let idx = sel.get();
-            create_from_template(options[idx].0.as_ref(), ws_char, &key_ctx);
+            create_from_template(options[idx].0.as_ref(), ws_char, &key_ctx, Opener::Picker);
             return Propagation::Stop;
         }
 
@@ -293,7 +300,7 @@ fn attach_template_key_handler(
         {
             if let Some(opt) = options.iter().find(|o| o.key() == Some(pressed)) {
                 key_ctx.session.held_key.hold(keycode);
-                create_from_template(opt.0.as_ref(), ws_char, &key_ctx);
+                create_from_template(opt.0.as_ref(), ws_char, &key_ctx, Opener::Picker);
                 return Propagation::Stop;
             }
         }

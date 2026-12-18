@@ -85,28 +85,78 @@ pub fn resolve_create_request(
     vars: &[(String, String)],
     title: Option<&str>,
 ) -> anyhow::Result<CreateRequest> {
+    let (template, values) = resolve_template(config, ch, template, vars)?;
+    if let Some(template) = template {
+        let missing = missing_variables(template, &values);
+        anyhow::ensure!(
+            missing.is_empty(),
+            "template '{}' needs --var for: {} (or --ask for a form)",
+            template.name,
+            missing.join(", ")
+        );
+    }
+    Ok(CreateRequest::from_template(
+        config, ch, template, values, title,
+    ))
+}
+
+/// What has to be asked before a workspace can be created.
+#[derive(Debug)]
+pub enum Question {
+    /// Which template to use, if any.
+    Template,
+    /// The variables of `template`, of which some are `given`.
+    Variables {
+        template: Template,
+        given: HashMap<String, String>,
+    },
+}
+
+/// What `switch KEY --ask` asks, as the overlay does for the same key; `None`
+/// when [`resolve_create_request`] has all it needs.
+///
+/// # Errors
+/// As [`resolve_create_request`], except that variables may be missing.
+pub fn open_question(
+    config: &ResolvedConfig,
+    ch: char,
+    template: Option<&str>,
+    vars: &[(String, String)],
+) -> anyhow::Result<Option<Question>> {
+    let (template, given) = resolve_template(config, ch, template, vars)?;
+    Ok(match template {
+        Some(t) if !missing_variables(t, &given).is_empty() => Some(Question::Variables {
+            template: t.clone(),
+            given,
+        }),
+        None if config.should_show_templates(ch) => Some(Question::Template),
+        _ => None,
+    })
+}
+
+/// The template the CLI creates the workspace for `ch` from, if any, and the
+/// values `vars` gives its variables.
+fn resolve_template<'a>(
+    config: &'a ResolvedConfig,
+    ch: char,
+    template: Option<&str>,
+    vars: &[(String, String)],
+) -> anyhow::Result<(Option<&'a Template>, HashMap<String, String>)> {
     let template = match template {
         Some(name) => Some(find_template(config, name)?),
         None => config.template_for(ch),
     };
+    let mut values = HashMap::new();
     let Some(template) = template else {
         anyhow::ensure!(vars.is_empty(), "--var needs a template");
-        return Ok(CreateRequest::from_template(
-            config,
-            ch,
-            None,
-            HashMap::new(),
-            title,
-        ));
+        return Ok((None, values));
     };
-    let name = &template.name;
-
-    let declared: Vec<&str> = template.variables.iter().map(|v| v.name.as_str()).collect();
-    let mut values: HashMap<String, String> = HashMap::new();
     for (var, value) in vars {
         let Some(declared) = template.variables.iter().find(|v| v.name == *var) else {
+            let declared: Vec<&str> = template.variables.iter().map(|v| v.name.as_str()).collect();
             anyhow::bail!(
-                "template '{name}' has no variable '{var}' (it has: {})",
+                "template '{}' has no variable '{var}' (it has: {})",
+                template.name,
                 if declared.is_empty() {
                     "none".to_string()
                 } else {
@@ -120,24 +170,13 @@ pub fn resolve_create_request(
         };
         values.insert(var.clone(), value);
     }
-    let missing: Vec<&str> = declared
-        .iter()
-        .copied()
-        .filter(|v| !values.contains_key(*v))
-        .collect();
-    anyhow::ensure!(
-        missing.is_empty(),
-        "template '{name}' needs --var for: {}",
-        missing.join(", ")
-    );
+    Ok((Some(template), values))
+}
 
-    Ok(CreateRequest::from_template(
-        config,
-        ch,
-        Some(template),
-        values,
-        title,
-    ))
+/// The variables of `template` without a value, in declaration order.
+fn missing_variables<'a>(template: &'a Template, values: &HashMap<String, String>) -> Vec<&'a str> {
+    let names = template.variables.iter().map(|v| v.name.as_str());
+    names.filter(|name| !values.contains_key(*name)).collect()
 }
 
 /// The template named `name`; the error lists the configured ones.
@@ -480,11 +519,11 @@ type = "text"
     fn create_request_missing_variable_errors() {
         assert_eq!(
             error(request('p', Some("dev"), &[], None)),
-            "template 'dev' needs --var for: project, branch"
+            "template 'dev' needs --var for: project, branch (or --ask for a form)"
         );
         assert_eq!(
             error(request('p', Some("dev"), &[("branch", "main")], None)),
-            "template 'dev' needs --var for: project"
+            "template 'dev' needs --var for: project (or --ask for a form)"
         );
     }
 
@@ -527,7 +566,7 @@ type = "text"
     fn create_request_bound_template_with_variables_needs_vars() {
         assert_eq!(
             error(request('y', None, &[], None)),
-            "template 'note' needs --var for: topic"
+            "template 'note' needs --var for: topic (or --ask for a form)"
         );
     }
 
@@ -536,6 +575,75 @@ type = "text"
         let req = request('y', None, &[("topic", "groceries")], Some("Shop")).unwrap();
         assert_eq!(req.ws_name, "dyn-y Shop");
         assert_eq!(req.hook_info.variables["topic"], "groceries");
+    }
+
+    fn question(
+        config: &str,
+        ch: char,
+        template: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> anyhow::Result<Option<Question>> {
+        let (config, _) = config::resolve_toml(config);
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        open_question(&config, ch, template, &vars)
+    }
+
+    #[test]
+    fn ask_for_the_missing_variables_of_the_template() {
+        // The key's own template, then the named one, which wins.
+        for (ch, template, name) in [('y', None, "note"), ('y', Some("place"), "place")] {
+            let Some(Question::Variables { template, given }) =
+                question(TEMPLATES, ch, template, &[]).unwrap()
+            else {
+                panic!("{name} has a variable to ask for");
+            };
+            assert_eq!(template.name, name);
+            assert!(given.is_empty());
+        }
+
+        let vars = [("project", "~/dev/app")];
+        let Some(Question::Variables { given, .. }) =
+            question(TEMPLATES, 'p', Some("dev"), &vars).unwrap()
+        else {
+            panic!("branch is missing");
+        };
+        assert_eq!(
+            given,
+            HashMap::from([("project".to_string(), config::expand_tilde("~/dev/app"))])
+        );
+    }
+
+    #[test]
+    fn ask_nothing_when_everything_is_given() {
+        let asked = |ch, template, vars: &[_]| question(TEMPLATES, ch, template, vars).unwrap();
+        assert!(asked('y', None, &[("topic", "")]).is_none());
+        assert!(asked('x', None, &[]).is_none(), "no variables");
+        // Like the overlay, a key with its own programs skips the picker.
+        assert!(asked('a', None, &[]).is_none());
+        assert!(asked('p', None, &[]).is_some());
+    }
+
+    #[test]
+    fn ask_for_a_template_only_when_there_is_one_to_pick() {
+        let asked = question(TEMPLATES, 'p', None, &[]).unwrap();
+        assert!(matches!(asked, Some(Question::Template)));
+        assert!(question("", 'p', None, &[]).unwrap().is_none());
+        let bound = "[template.t]\nprograms = ['true']\n[workspace.x]\ntemplate = 't'";
+        assert!(question(bound, 'p', None, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn ask_still_refuses_what_no_form_can_fix() {
+        let error = |template, vars: &[_]| {
+            let asked = question(TEMPLATES, 'p', template, vars);
+            asked.unwrap_err().to_string()
+        };
+        assert!(error(Some("nope"), &[]).starts_with("unknown template 'nope'"));
+        assert!(error(Some("note"), &[("x", "")]).contains("has no variable 'x'"));
+        assert_eq!(error(None, &[("x", "")]), "--var needs a template");
     }
 
     #[test]
