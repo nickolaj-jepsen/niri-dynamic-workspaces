@@ -69,6 +69,12 @@ cwd = "$run/project dir"
 
 [template.plain]
 programs = ["true"]
+
+[template.pair]
+programs = [
+    "sh -c 'sleep .7; exec foot --app-id ndw-first sleep 120'",
+    "foot --app-id ndw-second sleep 120",
+]
 CONFIG
 mkdir -p "$run/project dir"
 
@@ -130,6 +136,13 @@ workspaces --arg baseline "$baseline" 'all(.[]; .name != "dyn-a") and any(.[]; .
 ndw switch a --template plain
 if ndw cwd >/dev/null 2>&1; then echo "A recreated workspace must not inherit a cwd" >&2; exit 1; fi
 ndw delete a
+
+# Columns follow the template's program order, although the first one's window
+# opens last, and the window that had the focus keeps it.
+ndw switch p --template pair
+windows '[.[] | select(.app_id | startswith("ndw-"))] | sort_by(.column) | map(.app_id) == ["ndw-first", "ndw-second"]'
+umbriel focused-window --json | jq -e '.app_id == "ndw-first"'
+ndw delete p
 
 # One key across monitors. The existing workspace stays on its own output.
 home_output=$(workspaces -r '.[] | select(.name == "dyn-b").output')

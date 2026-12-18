@@ -602,16 +602,24 @@ fn apply_column_order(
 /// keeps its window from a `uwsm app -- kitty`. Windows without an app id
 /// never match.
 fn match_windows(commands: &[Vec<String>], windows: &[Window]) -> Vec<Option<u64>> {
-    let mut unclaimed: Vec<(u64, &str)> = windows
+    let windows = windows
         .iter()
-        .filter_map(|w| Some((w.id, w.app_id.as_deref()?)))
-        .collect();
+        .filter_map(|w| Some((w.id, w.app_id.as_deref()?)));
+    match_apps(commands, windows)
+}
+
+/// [`match_windows`] for windows given as their id and app id.
+pub(crate) fn match_apps<'a, Id>(
+    commands: &[Vec<String>],
+    windows: impl Iterator<Item = (Id, &'a str)>,
+) -> Vec<Option<Id>> {
+    let mut unclaimed: Vec<(Id, &str)> = windows.collect();
     let mut claim = |matches: &dyn Fn(&str) -> bool| {
-        let i = unclaimed.iter().position(|&(_, app_id)| matches(app_id))?;
+        let i = unclaimed.iter().position(|(_, app_id)| matches(app_id))?;
         Some(unclaimed.remove(i).0)
     };
 
-    let mut slots: Vec<Option<u64>> = commands
+    let mut slots: Vec<Option<Id>> = commands
         .iter()
         .map(|command| {
             let program = command.first()?;

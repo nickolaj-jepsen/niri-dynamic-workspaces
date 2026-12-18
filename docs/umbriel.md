@@ -68,8 +68,13 @@ without workspace titles.
   workspace you are on returns to the previous one on that output. The daemon's
   `auto_delete_empty` cleanup likewise leaves workspaces declared in your own
   Umbriel config alone.
-- Programs use Umbriel's `spawn` action and its launch activation token. There
-  is no Niri-style fallback that tracks and reorders their windows.
+- Programs use Umbriel's `spawn` action, whose launch activation token opens a
+  program's first window on the new workspace even after you switch away. A
+  program that hands over to a running instance can lose the token; its window
+  then stays where it opens.
+- When a new workspace starts two or more programs, their columns are put in
+  list order as on Niri, for up to 15 seconds and only while you are on the
+  workspace. Only the `scrolling` layout is ordered.
 - Umbriel's move action targets the currently focused window. The overlay
   rejects the move if that window no longer matches its captured window.
 

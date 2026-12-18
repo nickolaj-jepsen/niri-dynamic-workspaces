@@ -27,7 +27,7 @@ use crate::backend::{
 use crate::config::{
     build_hook_env, parse_dynamic_name, workspace_name, workspace_name_with_title,
 };
-use crate::niri::{Debouncer, SpareRegistry, SPAWN_GRACE};
+use crate::niri::{match_apps, Debouncer, SpareRegistry, SPAWN_GRACE};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER: &str = "# niri-dynamic-workspaces: ";
@@ -40,12 +40,18 @@ struct Timing {
     /// For the windows of a workspace being deleted to close.
     close: Duration,
     poll: Duration,
+    /// For the windows of a new workspace's programs to open.
+    open: Duration,
+    /// How long those windows stay the same before their columns are ordered.
+    stable: Duration,
 }
 
 const TIMING: Timing = Timing {
     settle: Duration::from_secs(2),
     close: Duration::from_secs(5),
     poll: Duration::from_millis(50),
+    open: Duration::from_secs(15),
+    stable: Duration::from_millis(500),
 };
 
 /// Umbriel's JSON IPC: a request line answered by `{"ok": …}` or `{"err": …}`.
@@ -161,6 +167,7 @@ struct NativeWorkspace {
     persistent: bool,
     /// The last active workspace of its output before the current one.
     previous: bool,
+    layout: String,
 }
 
 impl NativeWorkspace {
@@ -174,8 +181,124 @@ impl NativeWorkspace {
 #[derive(Deserialize)]
 struct NativeWindow {
     id: String,
+    app_id: String,
     workspace: String,
     pinned: bool,
+    /// From 0; negative for a floating window or outside a scrolling layout.
+    column: i32,
+}
+
+/// Puts the columns of a new workspace's programs in command order, which
+/// Umbriel leaves in the order their windows opened.
+struct ColumnOrder {
+    transport: Arc<dyn Transport>,
+    /// The native id of the workspace.
+    workspace: String,
+    /// Non-empty argument vectors, in the desired column order.
+    commands: Vec<Vec<String>>,
+    timing: Timing,
+}
+
+impl ColumnOrder {
+    /// Order the columns each time the workspace's windows settle, until there
+    /// is one per program or their time to open is up. Best effort: the
+    /// overlay is closed by now, so problems go to stderr.
+    fn run(&self) {
+        if let Err(e) = self.watch() {
+            eprintln!("warning: failed to order program windows: {e:#}");
+        }
+    }
+
+    fn watch(&self) -> anyhow::Result<()> {
+        let deadline = Instant::now() + self.timing.open;
+        let mut seen = HashSet::new();
+        let mut changed = Some(Instant::now());
+        while Instant::now() < deadline {
+            let windows = self.windows()?;
+            let ids: HashSet<String> = windows.iter().map(|w| w.id.clone()).collect();
+            if ids != seen {
+                seen = ids;
+                changed = Some(Instant::now());
+            } else if changed.is_some_and(|at| at.elapsed() >= self.timing.stable) {
+                changed = None;
+                self.arrange(&windows)?;
+                if windows.len() >= self.commands.len() {
+                    break;
+                }
+            }
+            thread::sleep(self.timing.poll);
+        }
+        Ok(())
+    }
+
+    fn windows(&self) -> anyhow::Result<Vec<NativeWindow>> {
+        let mut windows: Vec<NativeWindow> = query(&*self.transport, &json!({"cmd":"windows"}))?;
+        windows.retain(|w| !w.pinned && w.workspace == self.workspace);
+        Ok(windows)
+    }
+
+    /// The workspace while its columns can be ordered: Umbriel only moves the
+    /// focused column, and focusing one would pull a user who left back.
+    fn orderable(&self) -> anyhow::Result<Option<NativeWorkspace>> {
+        let workspaces: Vec<NativeWorkspace> =
+            query(&*self.transport, &json!({"cmd":"workspaces"}))?;
+        Ok(workspaces
+            .into_iter()
+            .find(|w| w.id == self.workspace && w.focused && w.layout == "scrolling"))
+    }
+
+    /// Move the column of each program's window among `windows` to its place,
+    /// then give the focus back.
+    fn arrange(&self, windows: &[NativeWindow]) -> anyhow::Result<()> {
+        let apps = windows.iter().map(|w| (w.id.as_str(), w.app_id.as_str()));
+        let mut restore = None;
+        for (place, id) in (0..).zip(match_apps(&self.commands, apps)) {
+            let Some(id) = id else { continue };
+            let Some(workspace) = self.orderable()? else {
+                return Ok(());
+            };
+            // Earlier moves shift columns, so read the current ones.
+            let current = self.windows()?;
+            let last = current.iter().map(|w| w.column).max().unwrap_or_default();
+            let Some(from) = current
+                .iter()
+                .find(|w| w.id == id && w.column >= 0)
+                .map(|w| w.column)
+            else {
+                continue;
+            };
+            let to = last.min(place);
+            if from == to {
+                continue;
+            }
+            restore.get_or_insert(workspace.focused_window);
+            self.focus(id)?;
+            let step = if from < to {
+                "column-move-right"
+            } else {
+                "column-move-left"
+            };
+            for _ in 0..from.abs_diff(to) {
+                self.transport
+                    .request(&json!({"cmd":"action", "action":step}))?;
+            }
+        }
+        match restore {
+            Some(id) if !id.is_empty() && self.orderable()?.is_some() => self.focus(&id),
+            _ => Ok(()),
+        }
+    }
+
+    fn focus(&self, window: &str) -> anyhow::Result<()> {
+        self.transport
+            .request(&json!({"cmd":"action", "action":"window-focus", "window":window}))
+            .map(drop)
+    }
+}
+
+/// Send `request` and read the reply as a `T`.
+fn query<T: DeserializeOwned>(transport: &dyn Transport, request: &Value) -> anyhow::Result<T> {
+    serde_json::from_value(transport.request(request)?).context("unexpected Umbriel IPC result")
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -357,8 +480,7 @@ impl Client {
     }
 
     fn request<T: DeserializeOwned>(&self, request: &Value) -> anyhow::Result<T> {
-        serde_json::from_value(self.transport.request(request)?)
-            .context("unexpected Umbriel IPC result")
+        query(&*self.transport, request)
     }
 
     fn act(&self, request: &Value) -> anyhow::Result<()> {
@@ -1092,20 +1214,35 @@ impl Backend for Client {
         let title = parse_dynamic_name(create.ws_name, create.prefix).and_then(|(_, title)| title);
         let (ws, created) =
             self.create_or_find(create.prefix, create.ch, title, create.cwd, true)?;
+        let mut background = None;
         if created {
-            let mut commands = create.commands.iter().filter(|c| !c.is_empty()).peekable();
+            let commands: Vec<Vec<String>> = create
+                .commands
+                .iter()
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .collect();
             // It stays empty until a program maps a window, which the daemon's
             // cleanup would take for abandoned once the user switches away.
-            if commands.peek().is_some() {
+            if !commands.is_empty() {
                 self.spare(&ws, SPAWN_GRACE);
             }
-            for command in commands {
+            for command in &commands {
                 self.spawn(command)?;
+            }
+            if commands.len() >= 2 {
+                let order = ColumnOrder {
+                    transport: self.transport.clone(),
+                    workspace: ws.id,
+                    commands,
+                    timing: self.timing,
+                };
+                background = Some(Box::new(move || order.run()) as Box<dyn FnOnce() + Send>);
             }
         }
         Ok(Switched {
             created,
-            background: None,
+            background,
         })
     }
 
@@ -1230,6 +1367,8 @@ mod tests {
         settle: Duration::from_millis(60),
         close: Duration::from_millis(60),
         poll: Duration::from_millis(2),
+        open: Duration::from_millis(300),
+        stable: Duration::from_millis(10),
     };
 
     #[expect(
@@ -1241,12 +1380,35 @@ mod tests {
         name: String,
         named: bool,
         output: String,
+        /// One column each, left to right.
         windows: Vec<String>,
+        /// Its last focused window; the first one until another is.
+        focused_window: Option<String>,
         /// Named by a rule of the include, so a reload without it retires it.
         declared: bool,
         persistent: bool,
         /// A program spawned here has opened no window yet.
         reserved: bool,
+    }
+
+    impl FakeWorkspace {
+        fn focused_window(&self) -> Option<&String> {
+            let focused = self.focused_window.as_ref();
+            focused
+                .filter(|id| self.windows.contains(id))
+                .or(self.windows.first())
+        }
+
+        /// A window's app id is its id up to the dash.
+        fn window_json(&self, id: &str) -> Value {
+            json!({
+                "id": id,
+                "app_id": id.split('-').next(),
+                "workspace": self.id,
+                "pinned": false,
+                "column": self.windows.iter().position(|w| w == id),
+            })
+        }
     }
 
     /// A scripted Umbriel: two outputs with one workspace each, an include it
@@ -1310,6 +1472,7 @@ mod tests {
                 named: name.is_some(),
                 output: output.to_owned(),
                 windows: Vec::new(),
+                focused_window: None,
                 declared,
                 persistent: name.is_some(),
                 reserved: false,
@@ -1327,8 +1490,13 @@ mod tests {
         }
 
         fn open_window(&mut self, workspace: &str) -> String {
+            self.open_app(workspace, "window")
+        }
+
+        /// Open a window of `app` as the last column of `workspace`.
+        fn open_app(&mut self, workspace: &str, app: &str) -> String {
             self.next += 1;
-            let window = format!("window-{}", self.next);
+            let window = format!("{app}-{}", self.next);
             self.workspaces
                 .iter_mut()
                 .find(|w| w.named && w.name == workspace)
@@ -1392,7 +1560,8 @@ mod tests {
                         "focused": active && ws.output == self.focused_output,
                         "active": active,
                         "urgent": false,
-                        "focused_window": ws.windows.first().cloned().unwrap_or_default(),
+                        "focused_window": ws.focused_window().cloned().unwrap_or_default(),
+                        "layout": "scrolling",
                         "window_count": ws.windows.len(),
                         "persistent": ws.persistent,
                         "previous": !active && self.previous.get(&ws.output) == Some(&ws.id),
@@ -1406,11 +1575,7 @@ mod tests {
             let list: Vec<Value> = self
                 .workspaces
                 .iter()
-                .flat_map(|ws| {
-                    ws.windows
-                        .iter()
-                        .map(|id| json!({"id": id, "workspace": ws.id, "pinned": false}))
-                })
+                .flat_map(|ws| ws.windows.iter().map(|id| ws.window_json(id)))
                 .collect();
             json!(list)
         }
@@ -1539,6 +1704,29 @@ mod tests {
                         ws.windows.retain(|id| id != window);
                     }
                 }
+                "window-focus" => {
+                    let window = request["window"].as_str().unwrap().to_owned();
+                    let ws = self
+                        .workspaces
+                        .iter_mut()
+                        .find(|w| w.windows.contains(&window))
+                        .with_context(|| format!("Umbriel: unknown window: {window}"))?;
+                    ws.focused_window = Some(window);
+                    let id = ws.id.clone();
+                    self.focus(&id);
+                }
+                action @ ("column-move-left" | "column-move-right") => {
+                    let id = self.focused().id.clone();
+                    let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+                    let window = ws.focused_window().context("Umbriel: no focused window")?;
+                    let from = ws.windows.iter().position(|w| w == window).unwrap();
+                    let to = if action == "column-move-left" {
+                        from - 1
+                    } else {
+                        from + 1
+                    };
+                    ws.windows.swap(from, to);
+                }
                 "workspace-move-to-output" => {
                     let destination = request["destination"].as_str().unwrap();
                     ensure!(
@@ -1577,8 +1765,8 @@ mod tests {
                 "windows" => Ok(world.windows_json()),
                 "focused-window" => {
                     let ws = world.focused();
-                    let window = ws.windows.first().context("Umbriel: no focused window")?;
-                    Ok(json!({"id": window, "workspace": ws.id, "pinned": false}))
+                    let window = ws.focused_window().context("Umbriel: no focused window")?;
+                    Ok(ws.window_json(window))
                 }
                 "action" => world.action(request),
                 "config-get" => {
@@ -1674,6 +1862,72 @@ mod tests {
         let world = fake.world();
         assert_eq!(world.focused().name, "dyn-a");
         assert_eq!(world.spawned.len(), 1);
+    }
+
+    /// Create dyn-a with `commands`, have `open` open their windows, and
+    /// return the columns once they are ordered.
+    fn ordered(
+        label: &str,
+        commands: &[&str],
+        open: impl FnOnce(&Fake) + Send,
+    ) -> (Vec<String>, Arc<Fake>) {
+        let (client, fake, _) = session(label);
+        let commands: Vec<Vec<String>> = commands.iter().map(|c| argv(c)).collect();
+        let create = Create {
+            prefix: "dyn-",
+            ch: 'a',
+            ws_name: "dyn-a",
+            commands: &commands,
+            cwd: None,
+        };
+        let background = client.switch_workspace(&create).unwrap().background;
+        thread::scope(|scope| {
+            scope.spawn(|| open(&fake));
+            background.expect("several programs are ordered")();
+        });
+        let columns = fake.world().named("dyn-a").unwrap().windows.clone();
+        let apps = columns.iter().map(|id| id.split('-').next().unwrap());
+        (apps.map(str::to_owned).collect(), fake)
+    }
+
+    #[test]
+    fn program_columns_follow_the_command_order() {
+        let (columns, fake) = ordered("order", &["editor", "kitty", "firefox"], |fake| {
+            for app in ["firefox", "kitty", "editor"] {
+                fake.world().open_app("dyn-a", app);
+            }
+        });
+        assert_eq!(columns, ["editor", "kitty", "firefox"]);
+        // The window that had the focus keeps it.
+        let world = fake.world();
+        assert!(world
+            .focused()
+            .focused_window()
+            .unwrap()
+            .starts_with("firefox"));
+    }
+
+    #[test]
+    fn a_late_program_is_ordered_once_it_opens() {
+        let (columns, _) = ordered("late", &["wrapper", "kitty"], |fake| {
+            fake.world().open_app("dyn-a", "kitty");
+            thread::sleep(FAST.stable * 5);
+            // No word of its command names this app, so kitty makes way for it.
+            fake.world().open_app("dyn-a", "zed");
+        });
+        assert_eq!(columns, ["zed", "kitty"]);
+    }
+
+    #[test]
+    fn columns_stay_when_the_user_left_the_workspace() {
+        let (columns, fake) = ordered("left", &["editor", "kitty"], |fake| {
+            let mut world = fake.world();
+            world.open_app("dyn-a", "kitty");
+            world.open_app("dyn-a", "editor");
+            world.focus("OUT-2:2");
+        });
+        assert_eq!(columns, ["kitty", "editor"]);
+        assert_eq!(fake.world().focused().id, "OUT-2:2");
     }
 
     #[test]
