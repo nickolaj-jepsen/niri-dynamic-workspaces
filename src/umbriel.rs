@@ -422,6 +422,21 @@ fn read_include(path: &Path) -> anyhow::Result<String> {
     }
 }
 
+/// The `[[workspace]]` rules Umbriel has loaded, from this app and the user.
+#[derive(Default, Deserialize)]
+struct ActiveRules {
+    /// Set at runtime instead of by the config files.
+    #[serde(rename = "override")]
+    overridden: bool,
+    value: Vec<Value>,
+}
+
+impl ActiveRules {
+    fn declares(&self, name: &str) -> bool {
+        self.value.iter().any(|rule| rule["name"] == name)
+    }
+}
+
 /// The include, locked for a change, with the rules of this compositor run.
 struct Opened<'a> {
     path: &'a Path,
@@ -745,20 +760,20 @@ impl Client {
         }
     }
 
+    fn active_rules(&self) -> anyhow::Result<ActiveRules> {
+        match self.request(&json!({"cmd":"config-get", "args":["workspace"]})) {
+            // How Umbriel answers when its config has no `[[workspace]]`.
+            Err(e) if format!("{e:#}").contains("unknown config key") => Ok(ActiveRules::default()),
+            active => active,
+        }
+    }
+
     /// Why Umbriel's active config disagrees with the include after a reload:
     /// `declared` says whether the include has a rule for `name`. `None` when
     /// the config matches it, so the cause lies elsewhere.
     fn unapplied(&self, path: &Path, name: &str, declared: bool) -> Option<String> {
-        #[derive(Deserialize)]
-        struct Active {
-            #[serde(rename = "override")]
-            overridden: bool,
-            value: Vec<Value>,
-        }
         // Asked before the rollback, while the include still holds the change.
-        let active: Active = self
-            .request(&json!({"cmd":"config-get", "args":["workspace"]}))
-            .ok()?;
+        let active = self.active_rules().ok()?;
         if active.overridden {
             return Some(
                 "a runtime `umbriel config set workspace` override hides the config files; \
@@ -766,8 +781,7 @@ impl Client {
                     .to_owned(),
             );
         }
-        let loaded = active.value.iter().any(|rule| rule["name"] == name);
-        (loaded != declared).then(|| {
+        (active.declares(name) != declared).then(|| {
             format!(
                 "Umbriel did not load {}. Either its config has an error (run `umbriel \
                  config validate`), or it does not include the file (see docs/umbriel.md)",
@@ -1955,6 +1969,10 @@ mod tests {
                         .iter()
                         .map(|(name, output)| json!({"name": name, "home_output": output}))
                         .collect();
+                    ensure!(
+                        !value.is_empty() || world.overridden,
+                        "Umbriel: unknown config key: workspace"
+                    );
                     Ok(json!({"override": world.overridden, "value": value}))
                 }
                 other => bail!("Umbriel: unknown command: {other}"),
