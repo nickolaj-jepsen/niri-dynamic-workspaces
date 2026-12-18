@@ -120,6 +120,8 @@ pub struct PendingDelete {
     pub id: u64,
     /// Full name at lookup, title included.
     pub name: String,
+    /// The directory recorded for it, which deleting forgets.
+    pub cwd: Option<PathBuf>,
 }
 
 /// One compositor, as the overlay and CLI use it. Workspace and window ids
@@ -149,7 +151,8 @@ pub trait Backend: Sync {
         target: WorkspaceSelector,
         title: Option<&str>,
     ) -> anyhow::Result<char>;
-    /// The directory recorded for the dynamic workspace `name` with key `ch`.
+    /// The directory recorded for the dynamic workspace `name` with key `ch`,
+    /// which may not exist (any more).
     fn recorded_cwd(&self, prefix: &str, ch: char, name: &str) -> anyhow::Result<Option<PathBuf>>;
     /// Focus the workspace, creating it and spawning its programs when it
     /// does not exist yet.
@@ -235,8 +238,8 @@ pub fn current() -> &'static dyn Backend {
 }
 
 /// The local working directory recorded for a dynamic workspace: the one with
-/// key `ch`, or the focused one without it. `None` when it has none, and an
-/// error when there is no such workspace or it is not dynamic.
+/// key `ch`, or the focused one without it. `None` when it has none or that
+/// is gone, and an error when there is no such workspace or it is not dynamic.
 pub fn workspace_cwd(prefix: &str, ch: Option<char>) -> anyhow::Result<Option<PathBuf>> {
     let backend = current();
     let name = backend
@@ -260,7 +263,8 @@ pub fn workspace_cwd(prefix: &str, ch: Option<char>) -> anyhow::Result<Option<Pa
     let Some((ch, _)) = config::parse_dynamic_name(&name, prefix) else {
         bail!("workspace '{name}' is not a dynamic workspace");
     };
-    backend.recorded_cwd(prefix, ch, &name)
+    let cwd = backend.recorded_cwd(prefix, ch, &name)?;
+    Ok(cwd.filter(|cwd| cwd.is_dir()))
 }
 
 /// Niri: the IPC lives in [`niri`], and [`state`] keeps what niri cannot.
@@ -379,7 +383,9 @@ impl Backend for Niri {
     }
 
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
-        niri::begin_delete(prefix, ch)
+        let mut pending = niri::begin_delete(prefix, ch)?;
+        pending.cwd = state::lookup(ch, &pending.name);
+        Ok(pending)
     }
 
     fn finish_delete(

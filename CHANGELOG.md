@@ -13,6 +13,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - `scratchpad = "NAME"` in a `[workspace.KEY]` table toggles that Umbriel scratchpad from the overlay and `switch KEY`, and lets `move-window` put a window into it.
 - Templates take an optional `cwd = "{{path}}"`, a local working directory recorded with the workspace when it is created.
 - `cwd [KEY]` prints the recorded directory of the focused workspace (or of `KEY`) for a hotkey to reuse. It opens no overlay, changes no focus, and exits non-zero with no output when the workspace has none, so callers can fall back.
+- `on_create` and `on_delete` hooks get the recorded directory as `NDW_CWD`, empty when the workspace has none, so a hook can stop a project's containers when its workspace is deleted.
 
 ### Changed
 

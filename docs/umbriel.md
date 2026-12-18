@@ -64,8 +64,8 @@ hide_when_empty = true
 
 Templates work here too, `cwd` included: the path is kept in this app's include
 next to the title, and `cwd` reads it back as on Niri, from any shell in the
-session. A restarted Umbriel starts without directories, just as it starts
-without workspace titles.
+session. Hooks get it as `NDW_CWD`. A restarted Umbriel starts without
+directories, just as it starts without workspace titles.
 
 ## Prototype limits
 

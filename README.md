@@ -282,7 +282,7 @@ template = "browser"             # key w always creates from browser
   placeholders as `programs`, and a leading `~/` is expanded. It is recorded
   when the workspace is created, so it survives the program exiting, a shell
   inside it changing directory, and switching away and back; it is forgotten
-  when the workspace is deleted
+  when the workspace is deleted. [Hooks](#hooks) get it as `NDW_CWD`
 
 #### Hooks
 
@@ -298,7 +298,7 @@ on_delete = ["cleanup-workspace.sh"]
 - `on_create` runs whenever a workspace is created, also by `move-window`
 - `on_delete` runs whenever a workspace is deleted, also when the daemon
   removes an empty one (`auto_delete_empty`); `NDW_TEMPLATE` is empty and no
-  `NDW_VAR_*` are set for it
+  `NDW_VAR_*` are set for it, but `NDW_CWD` is
 - Deleting a workspace asks its windows to close and runs `on_delete` once
   they have. If one is still open after 5 seconds (an editor asking to save,
   a terminal with a running job), the workspace keeps its name and `on_delete`
@@ -314,6 +314,10 @@ on_delete = ["cleanup-workspace.sh"]
 - Environment variables set for each hook:
   - `NDW_WORKSPACE_NAME` — full workspace name, title included (e.g. `dyn-a My Project`)
   - `NDW_WORKSPACE_KEY` — single character key (e.g. `a`)
+  - `NDW_CWD` — the directory recorded for the workspace by its template's
+    `cwd`, whether or not it exists (empty when it has none). To stop a
+    project's containers with its workspace:
+    `on_delete = ['[ -n "$NDW_CWD" ] && cd "$NDW_CWD" && docker compose down']`
   - `NDW_TEMPLATE` — template name if used (empty otherwise)
   - `NDW_VAR_<NAME>` — template variable values. The name is uppercased and
     any character other than an ASCII letter or digit becomes `_` (`path` →

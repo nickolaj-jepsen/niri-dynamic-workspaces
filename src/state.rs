@@ -108,7 +108,7 @@ fn forget_in(dir: &Path, key: char, name: &str) {
 }
 
 /// The directory recorded for the workspace `name` with key `key`, if an
-/// entry matches it and the directory is still there.
+/// entry matches it.
 pub fn lookup(key: char, name: &str) -> Option<PathBuf> {
     lookup_in(&dir()?, &session(), key, name)
 }
@@ -154,7 +154,7 @@ fn lookup_in(dir: &Path, session: &str, key: char, name: &str) -> Option<PathBuf
         return None;
     }
     let cwd = PathBuf::from(entry.cwd);
-    (cwd.is_absolute() && cwd.is_dir()).then_some(cwd)
+    cwd.is_absolute().then_some(cwd)
 }
 
 #[cfg(test)]
@@ -199,12 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn lookup_requires_the_directory_to_exist() {
+    fn lookup_reports_a_directory_that_is_gone() {
         let dir = temp_dir("gone");
         let cwd = workspace_dir(&dir);
         remember_in(&dir, SESSION, 'a', "dyn-a", Some(cwd.to_str().unwrap())).unwrap();
         fs::remove_dir_all(&cwd).unwrap();
-        assert_eq!(lookup_in(&dir, SESSION, 'a', "dyn-a"), None);
+        assert_eq!(lookup_in(&dir, SESSION, 'a', "dyn-a"), Some(cwd));
         fs::remove_dir_all(&dir).unwrap();
     }
 

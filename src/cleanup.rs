@@ -1,6 +1,7 @@
 //! The daemon's cleanup of empty workspaces.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -31,6 +32,8 @@ pub struct Removable {
     pub key: char,
     /// Full name, title included.
     pub name: String,
+    /// The directory recorded for it, which removing it forgets.
+    pub cwd: Option<PathBuf>,
 }
 
 /// What cleanup needs from a compositor.
@@ -150,7 +153,8 @@ pub fn pass(
         }
         match source.remove(&config.prefix, &ws) {
             Ok(true) => {
-                let env = build_hook_env(&ws.name, ws.key, None, &HashMap::new());
+                let env =
+                    build_hook_env(&ws.name, ws.key, ws.cwd.as_deref(), None, &HashMap::new());
                 run_hooks(&config.on_delete, &env, |argv| source.spawn(argv));
             }
             Ok(false) => {}
@@ -399,6 +403,7 @@ mod tests {
             id: u64::from(key) - u64::from('a') + 1,
             key,
             name: format!("dyn-{key} Notes"),
+            cwd: Some(format!("/home/u/{key}").into()),
         };
         keys.chars().map(workspace).collect()
     }
@@ -432,6 +437,7 @@ mod tests {
         for (argv, key) in fake.spawned.iter().zip(["b", "c"]) {
             assert!(argv.contains(&format!("NDW_WORKSPACE_NAME=dyn-{key} Notes")));
             assert!(argv.contains(&format!("NDW_WORKSPACE_KEY={key}")));
+            assert!(argv.contains(&format!("NDW_CWD=/home/u/{key}")));
             assert_eq!(argv.last().unwrap(), "hook");
         }
     }

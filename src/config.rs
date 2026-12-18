@@ -1235,19 +1235,25 @@ pub fn hook_env_var(name: &str) -> String {
     format!("NDW_VAR_{suffix}")
 }
 
-/// Build the environment variable pairs for hook execution.
+/// Build the environment variable pairs for hook execution. `cwd` is the
+/// directory recorded for the workspace.
 ///
 /// Variables follow the fixed entries under their [`hook_env_var`] names,
 /// ordered by variable name.
 pub fn build_hook_env(
     workspace_name: &str,
     workspace_key: char,
+    cwd: Option<&Path>,
     template_name: Option<&str>,
     variables: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         ("NDW_WORKSPACE_NAME".to_string(), workspace_name.to_string()),
         ("NDW_WORKSPACE_KEY".to_string(), workspace_key.to_string()),
+        (
+            "NDW_CWD".to_string(),
+            cwd.map(|cwd| cwd.display().to_string()).unwrap_or_default(),
+        ),
         (
             "NDW_TEMPLATE".to_string(),
             template_name.unwrap_or("").to_string(),
@@ -3940,7 +3946,8 @@ type = "text"
 
     #[test]
     fn build_hook_env_basic() {
-        let env = build_hook_env("dyn-a", 'a', None, &HashMap::new());
+        let env = build_hook_env("dyn-a", 'a', None, None, &HashMap::new());
+        assert!(env.contains(&("NDW_CWD".to_string(), String::new())));
         assert!(env.contains(&("NDW_WORKSPACE_NAME".to_string(), "dyn-a".to_string())));
         assert!(env.contains(&("NDW_WORKSPACE_KEY".to_string(), "a".to_string())));
         assert!(env.contains(&("NDW_TEMPLATE".to_string(), String::new())));
@@ -3948,7 +3955,9 @@ type = "text"
 
     #[test]
     fn build_hook_env_with_template() {
-        let env = build_hook_env("dyn-a", 'a', Some("dev"), &HashMap::new());
+        let cwd = Path::new("/home/u/my proj");
+        let env = build_hook_env("dyn-a", 'a', Some(cwd), Some("dev"), &HashMap::new());
+        assert!(env.contains(&("NDW_CWD".to_string(), "/home/u/my proj".to_string())));
         assert!(env.contains(&("NDW_TEMPLATE".to_string(), "dev".to_string())));
     }
 
@@ -3958,7 +3967,7 @@ type = "text"
             ("path".to_string(), "/home/user".to_string()),
             ("branch".to_string(), "main".to_string()),
         ]);
-        let env = build_hook_env("dyn-a", 'a', Some("dev"), &vars);
+        let env = build_hook_env("dyn-a", 'a', None, Some("dev"), &vars);
         assert!(env.contains(&("NDW_VAR_PATH".to_string(), "/home/user".to_string())));
         assert!(env.contains(&("NDW_VAR_BRANCH".to_string(), "main".to_string())));
     }
@@ -3975,7 +3984,7 @@ type = "text"
     #[test]
     fn build_hook_env_uses_shell_safe_names() {
         let vars = HashMap::from([("project-dir".to_string(), "/x".to_string())]);
-        let env = build_hook_env("dyn-a", 'a', Some("dev"), &vars);
+        let env = build_hook_env("dyn-a", 'a', None, Some("dev"), &vars);
         assert!(env.contains(&("NDW_VAR_PROJECT_DIR".to_string(), "/x".to_string())));
     }
 
@@ -3985,13 +3994,14 @@ type = "text"
             .into_iter()
             .map(|name| (name.to_string(), String::new()))
             .collect();
-        let env = build_hook_env("dyn-a", 'a', None, &vars);
+        let env = build_hook_env("dyn-a", 'a', None, None, &vars);
         let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
             [
                 "NDW_WORKSPACE_NAME",
                 "NDW_WORKSPACE_KEY",
+                "NDW_CWD",
                 "NDW_TEMPLATE",
                 "NDW_VAR_A",
                 "NDW_VAR_B",

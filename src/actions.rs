@@ -3,6 +3,7 @@
 //! delete completion run in the background while the application is held.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::Context as _;
 use gtk4::gio;
@@ -182,17 +183,19 @@ pub fn switch_workspace(
         run_held(app, job);
     }
     if switched.created {
-        run_create_hooks(config, ch, &request.ws_name, &request.hook_info);
+        run_create_hooks(config, ch, request);
     }
     Ok(())
 }
 
-/// Run the global on-create hooks, then those of `hook_info`'s template.
-fn run_create_hooks(config: &ResolvedConfig, ch: char, ws_name: &str, hook_info: &HookInfo) {
+/// Run the global on-create hooks, then those of `request`'s template.
+fn run_create_hooks(config: &ResolvedConfig, ch: char, request: &CreateRequest) {
+    let hook_info = &request.hook_info;
     let hooks = config::collect_create_hooks(config, hook_info.template_name.as_deref());
     let env = config::build_hook_env(
-        ws_name,
+        &request.ws_name,
         ch,
+        request.cwd.as_deref().map(Path::new),
         hook_info.template_name.as_deref(),
         &hook_info.variables,
     );
@@ -201,7 +204,7 @@ fn run_create_hooks(config: &ResolvedConfig, ch: char, ws_name: &str, hook_info:
 
 /// Delete the workspace for `ch`: ask its windows to close, then, on a
 /// background thread once they have, unset its name and run the on-delete
-/// hooks with that name.
+/// hooks with that name and the directory recorded for it.
 ///
 /// Errors from finding the workspace or asking its windows to close are
 /// returned directly. `on_done` gets the background outcome on the main
@@ -220,7 +223,13 @@ pub fn delete_workspace(
     let on_delete = config.hooks.on_delete.clone();
     let finish = move || {
         if backend.finish_delete(&prefix, ch, &pending)? {
-            let env = config::build_hook_env(&pending.name, ch, None, &HashMap::new());
+            let env = config::build_hook_env(
+                &pending.name,
+                ch,
+                pending.cwd.as_deref(),
+                None,
+                &HashMap::new(),
+            );
             backend.run_hooks(&on_delete, &env);
         }
         Ok(())
@@ -253,7 +262,11 @@ pub fn move_window(
     let created =
         backend::current().move_window(&config.workspace_prefix, ch, ws_name, window_id, follow)?;
     if created {
-        run_create_hooks(config, ch, ws_name, &HookInfo::default());
+        let request = CreateRequest {
+            ws_name: ws_name.to_string(),
+            ..Default::default()
+        };
+        run_create_hooks(config, ch, &request);
     }
     Ok(())
 }

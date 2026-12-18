@@ -25,6 +25,7 @@ scenarios=(
     move_window_creates_and_follows
     programs_open_in_order
     cwd_is_recorded_until_delete
+    hooks_get_the_recorded_directory
     daemon_removes_empty_workspaces
 )
 
@@ -133,6 +134,34 @@ template = \"project\"" || return 1
     # The next workspace on the key does not inherit it.
     configure </dev/null && wm_app switch p && within 5 focused_key_is p || return 1
     ! wm_app cwd p
+}
+
+scenario_hooks_get_the_recorded_directory() {
+    local log dir hook
+    log=$(wm_scratch)
+    dir="$log/my project"
+    hook="['echo \"\$NDW_WORKSPACE_KEY=\$NDW_CWD\" >>\"$log/"
+    mkdir "$dir" && wm_config <<CONFIG || return 1
+[general]
+auto_delete_empty = true
+
+[template.project]
+programs = ["foot --app-id project sleep 60"]
+cwd = "$dir"
+
+[workspace.p]
+template = "project"
+
+[hooks]
+on_create = ${hook}created"']
+on_delete = ${hook}deleted"']
+CONFIG
+    wm_app switch p && wm_app delete p && within 5 gone p || return 1
+    within 5 hooks_got created "p=$dir" && within 5 hooks_got deleted "p=$dir" || return 1
+    wm_app switch p && within 5 focused_app_is project && wm_daemon || return 1
+    # A moved window leaves p to the daemon's cleanup; b has no directory.
+    wm_app move-window b && within 15 gone p || return 1
+    within 5 hooks_got created "p=$dir" "p=$dir" b= && within 5 hooks_got deleted "p=$dir" "p=$dir"
 }
 
 scenario_daemon_removes_empty_workspaces() {

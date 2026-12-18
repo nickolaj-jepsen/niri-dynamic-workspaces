@@ -964,8 +964,7 @@ impl Client {
         self.act(&json!({"cmd":"action", "action":"spawn", "command":shell_command(argv)}))
     }
 
-    /// The directory recorded in the include for the workspace with key `ch`,
-    /// if it has one and it is still there.
+    /// The directory recorded in the include for the workspace with key `ch`.
     fn cwd(&self, prefix: &str, ch: char) -> anyhow::Result<Option<PathBuf>> {
         let name = workspace_name(prefix, ch);
         Ok(self
@@ -973,7 +972,7 @@ impl Client {
             .get(&name)
             .and_then(|entry| entry.cwd.as_deref())
             .map(PathBuf::from)
-            .filter(|cwd| cwd.is_absolute() && cwd.is_dir()))
+            .filter(|cwd| cwd.is_absolute()))
     }
 
     /// The windows that live on `ws`; a pinned one shows there without
@@ -1108,6 +1107,7 @@ impl cleanup::Source for &Client {
                     id: self.handle(ws),
                     key,
                     name: workspace_name_with_title(prefix, key, rule.title.as_deref()),
+                    cwd: rule.cwd.as_ref().map(PathBuf::from),
                 })
             })
             .collect())
@@ -1410,6 +1410,7 @@ impl Backend for Client {
         Ok(PendingDelete {
             id: self.handle(&ws),
             name: workspace_name_with_title(prefix, ch, rule.and_then(|r| r.title.as_deref())),
+            cwd: rule.and_then(|r| r.cwd.as_ref()).map(PathBuf::from),
         })
     }
 
@@ -2091,13 +2092,22 @@ mod tests {
     }
 
     fn switch(client: &Client, ws_name: &str, commands: &[Vec<String>]) -> anyhow::Result<bool> {
+        switch_in(client, ws_name, commands, None)
+    }
+
+    fn switch_in(
+        client: &Client,
+        ws_name: &str,
+        commands: &[Vec<String>],
+        cwd: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let (ch, _) = parse_dynamic_name(ws_name, "dyn-").unwrap();
         let create = Create {
             prefix: "dyn-",
             ch,
             ws_name,
             commands,
-            cwd: None,
+            cwd,
         };
         Ok(client.switch_workspace(&create)?.created)
     }
@@ -2459,7 +2469,7 @@ mod tests {
     #[test]
     fn deleting_closes_the_windows_then_retires_the_workspace() {
         let (client, fake, include) = session("delete");
-        switch(&client, "dyn-a Project", &[]).unwrap();
+        switch_in(&client, "dyn-a Project", &[], Some("/home/u/app")).unwrap();
         switch(&client, "dyn-b", &[]).unwrap();
         fake.world().open_window("dyn-a");
         fake.world().open_window("dyn-a");
@@ -2467,6 +2477,7 @@ mod tests {
 
         let pending = client.begin_delete("dyn-", 'a').unwrap();
         assert_eq!(pending.name, "dyn-a Project");
+        assert_eq!(pending.cwd.as_deref(), Some(Path::new("/home/u/app")));
         assert!(fake.world().named("dyn-a").unwrap().windows.is_empty());
         assert!(client.finish_delete("dyn-", 'a', &pending).unwrap());
         let world = fake.world();
@@ -2701,7 +2712,7 @@ mod tests {
     fn cleanup_retires_empty_unfocused_app_owned_workspaces() {
         let (client, fake, include) = session("cleanup");
         for name in ["dyn-a Title", "dyn-b", "dyn-c"] {
-            switch(&client, name, &[]).unwrap();
+            switch_in(&client, name, &[], Some("/home/u/app")).unwrap();
         }
         fake.world().open_window("dyn-b");
         // Declared in the user's own config, and shown on the other output.
@@ -2721,13 +2732,11 @@ mod tests {
             rules_in(&include).keys().collect::<Vec<_>>(),
             ["dyn-b", "dyn-c"]
         );
-        // The hooks get the full name, title included.
+        // The hooks get the full name, title included, and the directory.
         assert_eq!(world.spawned.len(), 1);
-        assert!(
-            world.spawned[0].contains("'NDW_WORKSPACE_NAME=dyn-a Title'"),
-            "{}",
-            world.spawned[0]
-        );
+        for var in ["'NDW_WORKSPACE_NAME=dyn-a Title'", "NDW_CWD=/home/u/app"] {
+            assert!(world.spawned[0].contains(var), "{}", world.spawned[0]);
+        }
     }
 
     #[test]

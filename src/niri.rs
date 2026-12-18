@@ -832,6 +832,7 @@ fn removable_workspaces(
             Some(Removable {
                 id: ws.id,
                 key,
+                cwd: crate::state::lookup(key, &name),
                 name,
             })
         })
@@ -939,7 +940,11 @@ fn begin_delete_impl(
     for win in windows.iter().filter(|w| w.workspace_id == Some(ws_id)) {
         send_action_with(client, Action::CloseWindow { id: Some(win.id) })?;
     }
-    Ok(PendingDelete { id: ws_id, name })
+    Ok(PendingDelete {
+        id: ws_id,
+        name,
+        cwd: None,
+    })
 }
 
 /// Wait until the pending workspace has no windows, then unset its name.
@@ -2094,7 +2099,8 @@ mod tests {
             pending,
             PendingDelete {
                 id: 10,
-                name: "dyn-a My Project".to_string()
+                name: "dyn-a My Project".to_string(),
+                cwd: None,
             }
         );
         assert_eq!(client.sent.len(), 4);
@@ -2122,6 +2128,7 @@ mod tests {
         PendingDelete {
             id: 10,
             name: "dyn-a".to_string(),
+            cwd: None,
         }
     }
 
