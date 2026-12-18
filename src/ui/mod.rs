@@ -23,6 +23,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::actions::{CreateRequest, Question};
 use crate::backend;
 use crate::config::ResolvedConfig;
+use crate::notify;
 
 use cards::{build_keyboard, build_static_workspace_row, DynWorkspaceInfo, GridModel};
 use keys::KeyVariant;
@@ -88,6 +89,15 @@ impl Mode {
             Self::Normal => "press key to select",
             Self::Delete => "press key to delete (closes its windows)",
             Self::MoveWindow => "press key to move the focused window",
+        }
+    }
+
+    /// The title of a notification that this mode's action failed.
+    pub const fn failure_title(self) -> &'static str {
+        match self {
+            Self::Normal => "Could not switch workspace",
+            Self::Delete => "Could not delete workspace",
+            Self::MoveWindow => "Could not move window",
         }
     }
 
@@ -980,6 +990,22 @@ fn close_and_toggle_scratchpad(name: &str, ctx: &ActionContext) {
     }
 }
 
+/// Start deleting the workspace for `ch`. The caller closes the overlay, which
+/// would cover the apps' own save prompts, so a later failure is a notification.
+fn begin_delete(ch: char, ctx: &ActionContext) -> anyhow::Result<()> {
+    let app = ctx
+        .window
+        .application()
+        .context("window has no application")?;
+    let late_app = app.clone();
+    crate::actions::delete_workspace(&app, &ctx.session.config, ch, move |result| {
+        if let Err(e) = result {
+            eprintln!("warning: {e:#}");
+            notify::send_held(&late_app, Mode::Delete.failure_title(), &format!("{e:#}"));
+        }
+    })
+}
+
 /// Act on key `ch` in the context's mode; `variant` says whether Alt was held.
 fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
     let config = &ctx.session.config;
@@ -1072,16 +1098,7 @@ fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
                 });
                 return;
             }
-            let Some(app) = ctx.window.application() else {
-                show_error(ctx, "Failed: window has no application");
-                return;
-            };
-            // The overlay closes first: it would cover the apps' own save prompts.
-            crate::actions::delete_workspace(&app, config, ch, |result| {
-                if let Err(e) = result {
-                    eprintln!("warning: {e:#}");
-                }
-            })
+            begin_delete(ch, ctx)
         }
         Mode::MoveWindow => window_to_move(ctx).and_then(|window| {
             crate::actions::move_window(config, ch, &ws_name, Some(window), follow)

@@ -4,6 +4,7 @@ mod cleanup;
 mod config;
 mod events;
 mod niri;
+mod notify;
 mod programs;
 mod state;
 #[cfg(test)]
@@ -12,6 +13,7 @@ mod ui;
 mod umbriel;
 
 use std::cell::RefCell;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -112,6 +114,18 @@ enum Command {
     },
 }
 
+impl Command {
+    /// The mode whose action this command takes on a key, without an overlay.
+    const fn direct_mode(&self) -> Option<ui::Mode> {
+        match self {
+            Self::Switch { key: Some(_), .. } => Some(ui::Mode::Normal),
+            Self::Delete { key: Some(_) } => Some(ui::Mode::Delete),
+            Self::MoveWindow { key: Some(_), .. } => Some(ui::Mode::MoveWindow),
+            _ => None,
+        }
+    }
+}
+
 /// How `switch KEY` creates the workspace when it does not exist yet.
 #[derive(clap::Args, Clone, Default)]
 struct CreateArgs {
@@ -205,20 +219,63 @@ fn report(cmdline: &ApplicationCommandLine, msg: &str) {
     cmdline.printerr_literal(&format!("{msg}\n"));
 }
 
-/// Exit status for a local invocation that failed after its handler returned.
+/// Exit status for a local invocation that failed, which GIO may not return.
 static LATE_EXIT_STATUS: AtomicI32 = AtomicI32::new(0);
 
-/// Report a failure from an async completion, after the command-line handler returned.
+/// Report a failure, also from an async completion after the command-line handler returned.
 ///
 /// The completion must hold a clone of `cmdline`: a forwarded caller waits
 /// for its last reference to drop, so it still gets the message and status.
-/// GIO reads a local invocation's status as soon as the handler returns, so
-/// `main` exits with it instead.
-fn fail_later(cmdline: &ApplicationCommandLine, msg: &str) {
+/// GIO reads a local invocation's status as soon as the handler returns, and
+/// drops it when the application is still held, so `main` exits with it instead.
+fn fail(cmdline: &ApplicationCommandLine, msg: &str) {
     report(cmdline, msg);
     cmdline.set_exit_status(1);
     if !cmdline.is_remote() {
         LATE_EXIT_STATUS.store(1, Ordering::Relaxed);
+    }
+}
+
+/// Set among the options of a call whose process has no terminal. Only the
+/// caller can tell, and a daemon may be the one handling the call.
+const NO_TERMINAL: &str = "no-terminal";
+
+/// Whether someone may be reading what this process prints. A keybind's
+/// process has no terminal.
+fn has_terminal() -> bool {
+    io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal()
+}
+
+/// Add [`NO_TERMINAL`] to this call's options if it applies, and have GIO go
+/// on to the command line.
+fn tell_no_terminal(options: &glib::VariantDict) -> i32 {
+    if !has_terminal() {
+        options.insert(NO_TERMINAL, true);
+    }
+    -1
+}
+
+/// Show the failure of a direct action as a notification when its caller has
+/// no terminal to read the error in.
+fn notify_unattended(
+    app: &gtk4::Application,
+    cmdline: &ApplicationCommandLine,
+    mode: ui::Mode,
+    error: &anyhow::Error,
+) {
+    if cmdline.options_dict().contains(NO_TERMINAL) {
+        notify::send_held(app, mode.failure_title(), &format!("{error:#}"));
+    }
+}
+
+/// [`notify_unattended`] for a failure before there is an application.
+fn notify_before_start(command: Option<&Command>, error: &anyhow::Error) {
+    let Some(mode) = command.and_then(Command::direct_mode) else {
+        return;
+    };
+    if !has_terminal() {
+        let body = format!("{error:#}");
+        glib::MainContext::default().block_on(notify::send(mode.failure_title(), &body));
     }
 }
 
@@ -445,10 +502,11 @@ fn handle_direct_action(
     match mode {
         ui::Mode::Normal => switch_dynamic(app, cmdline, cfg, ch, options),
         ui::Mode::Delete => {
-            let cmdline = cmdline.clone();
+            let (app_ref, cmdline) = (app.clone(), cmdline.clone());
             actions::delete_workspace(app, &cfg, ch, move |result| {
                 if let Err(e) = result {
-                    fail_later(&cmdline, &format!("error: {e:#}"));
+                    fail(&cmdline, &format!("error: {e:#}"));
+                    notify_unattended(&app_ref, &cmdline, mode, &e);
                 }
             })
         }
@@ -501,6 +559,7 @@ fn main() -> glib::ExitCode {
     let mut app_id = application_id();
     if let Err(e) = backend::select(cli.compositor, &mut app_id) {
         eprintln!("error: {e:#}");
+        notify_before_start(cli.command.as_ref(), &e);
         return glib::ExitCode::FAILURE;
     }
     // Rename and cwd use IPC only and do not initialize GTK.
@@ -522,6 +581,8 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|_| {
         ui::install_base_styles(&gdk::Display::default().expect("Could not get default display"));
     });
+
+    app.connect_handle_local_options(|_, options| tell_no_terminal(options));
 
     let hold_guard: RefCell<Option<ApplicationHoldGuard>> = RefCell::default();
 
@@ -583,7 +644,8 @@ fn main() -> glib::ExitCode {
             return match handle_direct_action(app, cmdline, &cli, mode, ch, &options) {
                 Ok(()) => 0,
                 Err(e) => {
-                    report(cmdline, &format!("error: {e:#}"));
+                    fail(cmdline, &format!("error: {e:#}"));
+                    notify_unattended(app, cmdline, mode, &e);
                     1
                 }
             };
@@ -594,7 +656,7 @@ fn main() -> glib::ExitCode {
     });
 
     let status = app.run();
-    // See fail_later: only main sees a local invocation's late failure.
+    // See fail: only main can return a held local invocation's failure.
     if status == glib::ExitCode::SUCCESS {
         LATE_EXIT_STATUS.load(Ordering::Relaxed).into()
     } else {
@@ -798,6 +860,26 @@ mod tests {
     }
 
     #[test]
+    fn only_commands_with_a_key_are_direct() {
+        let mode = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["ndw"], args].concat()).unwrap();
+            cli.command.as_ref().and_then(Command::direct_mode)
+        };
+        assert_eq!(mode(&["switch", "a"]), Some(ui::Mode::Normal));
+        assert_eq!(mode(&["delete", "a"]), Some(ui::Mode::Delete));
+        assert_eq!(mode(&["move-window", "a"]), Some(ui::Mode::MoveWindow));
+        for args in [
+            &["switch"][..],
+            &["delete"],
+            &["cwd", "a"],
+            &["daemon"],
+            &[],
+        ] {
+            assert_eq!(mode(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
     fn cli_debug_assert() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
@@ -863,12 +945,12 @@ mod tests {
     }
 
     #[test]
-    fn fail_later_records_a_local_failure() {
+    fn fail_records_a_local_failure() {
         let cmdline: ApplicationCommandLine = glib::Object::builder()
             .property("arguments", vec![b"ndw\0".to_vec()].to_variant())
             .build();
         assert!(!cmdline.is_remote());
-        fail_later(&cmdline, "error: late");
+        fail(&cmdline, "error: late");
         assert_eq!(cmdline.exit_status(), 1);
         assert_eq!(LATE_EXIT_STATUS.load(Ordering::Relaxed), 1);
     }

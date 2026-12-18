@@ -129,6 +129,72 @@ test_delete_keeps_workspace_with_open_window() {
     return "$ok"
 }
 
+# notified <text>: a desktop notification holds the text.
+notified() { [[ $("$h" notifications) == *"$1"* ]]; }
+bin=${NDW_BIN:-$here/../target/debug/niri-dynamic-workspaces}
+
+# fails_unattended_with <text> <cmd...>: it fails with the text on stderr and in a notification, run
+# without a terminal as by a keybind.
+fails_unattended_with() {
+    local err status text=$1
+    shift
+    err=$("$h" run "$@" </dev/null 2>&1 >/dev/null)
+    status=$?
+    [[ $status == 1 && $err == *"error: "*"$text"* ]] && until_true notified "$text"
+}
+
+test_direct_failure_without_terminal_notifies() {
+    "$h" app switch a </dev/null || return 1
+    fails_unattended_with "no focused window" "$bin" move-window x || return 1
+    fails_unattended_with "connect to Umbriel" env UMBRIEL_SOCKET=/nonexistent "$bin" --compositor umbriel switch b || return 1
+    # The daemon handles these but has to go by the caller's terminal.
+    "$h" daemon && "$h" app switch b </dev/null || return 1
+    fails_unattended_with "dyn-z" "$bin" delete z || return 1
+    # A title and a body for each failure, and nothing for what worked.
+    [[ $("$h" notifications | wc -l) == 6 ]]
+}
+
+test_direct_failure_in_terminal_does_not_notify() {
+    local done_file
+    done_file=$("$h" run printenv XDG_CONFIG_HOME)/done
+    "$h" daemon || return 1
+    "$h" run foot sh -c '"$0" delete z 2>/dev/null; echo $? >"$1"' "$bin" "$done_file" || return 1
+    [[ $(cat "$done_file") == 1 ]] || return 1
+    # One that does notify, so the other would have arrived by now.
+    fails_unattended_with "dyn-y" "$bin" delete y && ! notified "dyn-z"
+}
+
+notification_service_up() {
+    [[ $("$h" run dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.NameHasOwner string:org.freedesktop.Notifications) == *true* ]]
+}
+
+# Without a bus, and with a service that never answers: the error is the same, and the daemon's caller
+# does not wait for the notification.
+test_direct_failure_survives_broken_notifications() {
+    local err status
+    err=$("$h" run env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent "$bin" delete z </dev/null 2>&1 >/dev/null)
+    status=$?
+    [[ $status == 1 && $err == *"error: "*"dyn-z"* ]] || return 1
+    "$h" run dbus-test-tool black-hole --name=org.freedesktop.Notifications &
+    until_true notification_service_up && "$h" daemon || return 1
+    timeout 2 "$h" app delete y </dev/null
+    status=$?
+    [[ $status == 1 ]] && until_true notified "dyn-y" && "$h" serving
+}
+
+# The overlay closes first, so nothing else can show that the delete failed.
+test_overlay_delete_refused_notifies() {
+    local pid ok
+    general confirm_delete false || return 1
+    "$h" app switch a && spawn_window && pid=$(stop_window) || return 1
+    "$h" overlay delete && "$h" key a && "$h" closed &&
+        until_true_for 10 notified "did not close" && has_ws dyn-a
+    ok=$?
+    kill -CONT "$pid"
+    return "$ok"
+}
+
 # Once to an existing workspace (moved by name), once to a new one (by id).
 test_move_window_no_follow() {
     "$h" app switch b && "$h" app switch a && spawn_window one && spawn_window two || return 1
@@ -824,7 +890,7 @@ test_broken_config_still_opens() {
 }
 
 test_check_reports_problems() {
-    local err status bin=${NDW_BIN:-$here/../target/debug/niri-dynamic-workspaces}
+    local err status
     "$h" app check >/dev/null || return 1
     # No display, bus or HOME, as in a Nix build sandbox.
     env -i "$bin" check --config "$here/fixtures/config.toml" >/dev/null || return 1
@@ -963,6 +1029,10 @@ tests=(
     "${scenarios[@]}"
     delete_closes_windows_before_unnaming
     delete_keeps_workspace_with_open_window
+    direct_failure_without_terminal_notifies
+    direct_failure_in_terminal_does_not_notify
+    direct_failure_survives_broken_notifications
+    overlay_delete_refused_notifies
     move_window_no_follow
     move_window_without_window_creates_nothing
     hooks_outlive_the_process

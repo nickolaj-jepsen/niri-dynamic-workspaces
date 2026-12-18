@@ -15,6 +15,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - `cwd [KEY]` prints the recorded directory of the focused workspace (or of `KEY`) for a hotkey to reuse. It opens no overlay, changes no focus, and exits non-zero with no output when the workspace has none, so callers can fall back.
 - `on_create` and `on_delete` hooks get the recorded directory as `NDW_CWD`, empty when the workspace has none, so a hook can stop a project's containers when its workspace is deleted.
 - `switch KEY --ask` opens the overlay on the template form or picker a new workspace still needs, with any `--var` values filled in, so a keybind can open a template's form directly. An existing workspace is focused as before.
+- A desktop notification shows the error when a delete fails after the overlay has closed, or when `switch`, `delete` or `move-window KEY` fails without a terminal, as from a keybind.
 
 ### Changed
 

@@ -111,21 +111,29 @@ start() {
     mkdir -p "$(dirname "$config_file")" "$out_dir"
     cp "${NDW_E2E_CONFIG:-$here/fixtures/config.toml}" "$config_file"
     [[ -x $bin ]] || die "no binary at $bin (cargo build, or set NDW_BIN)"
-    for tool in cage niri grim wtype wlrctl jq dbus-daemon ${NDW_E2E_SIZE:+wlr-randr}; do
+    for tool in cage niri grim wtype wlrctl jq dbus-daemon dbus-monitor dbus-test-tool ${NDW_E2E_SIZE:+wlr-randr}; do
         command -v "$tool" >/dev/null || die "missing $tool (run inside 'nix develop')"
     done
 
     # The overlay forwards invocations over D-Bus; a private bus keeps a host daemon from answering.
     local dbus_addr
+    # The first servicedir wins: Notify starts the stub here, not the host's notification daemon.
+    mkdir -p "$run_dir/services"
+    cat >"$run_dir/services/org.freedesktop.Notifications.service" <<SERVICE
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=$(command -v dbus-test-tool) echo --name=org.freedesktop.Notifications
+SERVICE
     # nixpkgs' dbus-daemon --session reads /etc/dbus-1/session.conf, which only NixOS has.
     # unix:dir=$run_dir would overflow the socket path limit for a long NDW_E2E_DIR.
-    cat >"$run_dir/dbus.conf" <<'CONF'
+    cat >"$run_dir/dbus.conf" <<CONF
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
   <listen>unix:tmpdir=/tmp</listen>
   <auth>EXTERNAL</auth>
+  <servicedir>$run_dir/services</servicedir>
   <standard_session_servicedirs/>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -144,6 +152,11 @@ CONF
         die "session bus did not start"
     }
     dbus_addr=$(cat "$run_dir/dbus.addr")
+    dbus-monitor --address "$dbus_addr" "interface='org.freedesktop.Notifications',member='Notify'" \
+        >"$run_dir/notifications.log" 2>&1 &
+    echo $! >"$run_dir/notifications.pid"
+    # Its own NameAcquired signal, the last it gets before it becomes a monitor.
+    wait_for 10 test -s "$run_dir/notifications.log" || die "notification log did not start"
 
     # nixpkgs' libglvnd only finds EGL vendors under /run/opengl-driver, which only NixOS has.
     env -u WAYLAND_DISPLAY -u NIRI_SOCKET \
@@ -219,6 +232,7 @@ usage: harness.sh <command>
   escape           dismiss the overlay
   open | closed    is the overlay mapped / wait until it is not
   state            workspaces as JSON
+  notifications    summary and body of each desktop notification so far, a line each
   shot [name]      screenshot to e2e/out/<name>.png
   run <cmd...>     run any command against the nested session
   logs [n]         tail the bus, compositor and overlay logs
@@ -257,6 +271,10 @@ mode)    click_at $(mode_position "$1")
          sleep 0.5 ;;
 shot)    in_env grim "$out_dir/${1:-shot}.png" && echo "$out_dir/${1:-shot}.png" ;;
 state)   in_env niri msg -j workspaces ;;
+# Notify's strings are the app name, the icon, the summary and the body.
+notifications)
+         awk '/member=Notify/ { n = 0 } /^   string "/ && ++n > 2 { sub(/^   string "/, ""); sub(/"$/, ""); print }' \
+             "$run_dir/notifications.log" ;;
 open)    overlay_open ;;
 closed)  wait_for "${1:-10}" overlay_closed || die "overlay stayed open" ;;
 logs)    tail -n "${1:-20}" "$run_dir"/{dbus,niri,app}.log ;;

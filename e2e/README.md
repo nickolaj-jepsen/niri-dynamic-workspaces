@@ -65,6 +65,7 @@ scenarios as arguments to run only those.
 | `escape` | dismiss the overlay |
 | `open` / `closed` | is the overlay mapped, or wait until it is not |
 | `state` | workspaces as JSON |
+| `notifications` | summary and body of each desktop notification so far, a line each |
 | `shot [name]` | screenshot to `e2e/out/<name>.png` |
 | `run <cmd...>` | run any command against the nested session |
 | `logs [n]` | tail the bus, compositor and overlay logs |
@@ -109,7 +110,10 @@ its own D-Bus session bus, and `NDW_APP_ID=dev.nickolaj.niri-dynamic-workspaces.
 Without the private bus an installed daemon on the host bus would own the
 application id and answer the invocation instead. The bus runs from a config
 written to the run dir, not the host's `/etc/dbus-1`, and `GDK_DEBUG=no-portals`
-keeps GTK from waiting on a settings portal it activates there.
+keeps GTK from waiting on a settings portal it activates there. The bus starts
+a stub for `org.freedesktop.Notifications`, so no test pops up a notification
+on the host's desktop; `notifications` prints what it was sent. Only a direct
+action without a terminal notifies, so a test redirects stdin too.
 
 `fixtures/niri.kdl` turns on `workspace-auto-back-and-forth`, which makes
 focusing the active workspace jump to the previous one. The suite then sees

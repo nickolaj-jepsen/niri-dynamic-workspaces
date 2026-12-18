@@ -302,7 +302,7 @@ on_delete = ["cleanup-workspace.sh"]
 - Deleting a workspace asks its windows to close and runs `on_delete` once
   they have. If one is still open after 5 seconds (an editor asking to save,
   a terminal with a running job), the workspace keeps its name and `on_delete`
-  does not run
+  does not run; after a delete from the overlay, a desktop notification says so
 - niri launches them, like `programs`: they get niri's environment and
   working directory, keep running after the overlay closes, and are not part
   of the daemon's service
@@ -528,7 +528,9 @@ workspace.
 
 Errors and config warnings are printed in the invoking terminal, and a failed
 action exits non-zero, also when a daemon handles the call. A relative
-`--config` path is resolved against the caller's directory.
+`--config` path is resolved against the caller's directory. A failed action
+whose caller has no terminal, such as a keybind, also shows its error as a
+desktop notification.
 
 `delete` returns only after the windows have closed and the name is gone, so
 `delete a && switch a` creates a fresh dyn-a. If a window is still open after
@@ -624,6 +626,11 @@ the invoking terminal; a file that does not parse falls back to the defaults.
 module, the same problems fail the build (see `checkConfig`). The daemon logs to
 stderr, which for the Home Manager service is
 `journalctl --user -u niri-dynamic-workspaces`.
+
+A failure that would otherwise go unseen is also shown as a desktop
+notification, if a notification daemon is running: a delete that fails after
+the overlay has closed, and a `switch`, `delete` or `move-window KEY` that fails
+when run from a keybind.
 
 ## Development
 
