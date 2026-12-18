@@ -1,5 +1,5 @@
-/* Secondary text is dimmed by opacity, but no further than a contrast of 3:1 in any palette;
-   a test in ui/theme.rs measures it.
+/* Secondary text is dimmed by opacity, and tinted text mixed with the foreground, so that both
+   keep a contrast of 3:1 in any palette; a test in ui/theme.rs measures it.
 
    Colours and sizes are custom properties on `window`: themes/ set the primaries (--bg, --fg,
    --accent, --urgent, --danger), the rest derive below; sizes come from ui/metrics.rs. */
@@ -129,12 +129,12 @@ window.mode-switch .workspace-card.static.empty {
 .mode-tab.active.switch,
 .mode-tab.active.move-window {
     background-color: color-mix(in srgb, var(--accent-text) 15%, transparent);
-    color: var(--accent-text);
+    color: color-mix(in srgb, var(--accent-text) 50%, var(--card-fg));
 }
 
 .mode-tab.active.delete {
     background-color: color-mix(in srgb, var(--danger) 15%, transparent);
-    color: var(--danger);
+    color: color-mix(in srgb, var(--danger) 50%, var(--card-fg));
 }
 
 /* --- Hints & errors --- */
@@ -291,7 +291,7 @@ window.mode-switch .workspace-card.static.empty {
 
 .fuzzy-option.selected {
     background-color: color-mix(in srgb, var(--accent-text) 15%, transparent);
-    color: var(--accent-text);
+    color: color-mix(in srgb, var(--accent-text) 50%, var(--card-fg));
 }
 
 .fuzzy-more {

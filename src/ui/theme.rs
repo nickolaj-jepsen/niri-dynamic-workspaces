@@ -252,12 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn secondary_text_is_readable_in_every_fixed_palette() {
+    fn dimmed_and_tinted_text_is_readable_in_every_fixed_palette() {
         let rules = parse_rules(include_str!("../../style.css"));
         let card = ".workspace-card";
         let mut texts: Vec<Vec<Vec<&str>>> = vec![
             vec![vec![".backdrop"], vec![".hint"]],
             vec![vec![".mode-tabs"], vec![".mode-tab"]],
+            vec![
+                vec![".mode-tabs"],
+                vec![".mode-tab", ".mode-tab.active.switch"],
+            ],
+            vec![
+                vec![".mode-tabs"],
+                vec![".mode-tab", ".mode-tab.active.delete"],
+            ],
             vec![vec![".template-option"], vec![".template-programs"]],
             vec![
                 vec![".template-option", ".template-option.selected"],
@@ -268,6 +276,10 @@ mod tests {
             ],
             vec![vec![".variable-row"], vec![".variable-label"]],
             vec![vec![".variable-row"], vec![".fuzzy-more"]],
+            vec![
+                vec![".variable-row"],
+                vec![".fuzzy-option", ".fuzzy-option.selected"],
+            ],
             vec![
                 vec![".variable-row"],
                 vec![".variable-entry"],
