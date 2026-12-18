@@ -133,6 +133,8 @@ impl FuzzySelect {
 #[derive(Clone)]
 enum VariableWidget {
     Text(Entry),
+    /// A `dir` source without options: any existing absolute directory.
+    Dir(Entry),
     Enum(FuzzySelect),
     /// Placeholder while a command/dir source resolves on a worker thread.
     Loading(Entry),
@@ -143,6 +145,7 @@ impl VariableWidget {
     fn value(&self) -> Result<String, String> {
         match self {
             Self::Text(entry) => Ok(entry.text().to_string()),
+            Self::Dir(entry) => select_value(None, &entry.text(), Unmatched::UseDir),
             Self::Enum(fuzzy) => fuzzy.value(),
             Self::Loading(_) => Ok(String::new()),
         }
@@ -150,7 +153,7 @@ impl VariableWidget {
 
     fn grab_focus(&self) {
         match self {
-            Self::Text(entry) | Self::Loading(entry) => {
+            Self::Text(entry) | Self::Dir(entry) | Self::Loading(entry) => {
                 entry.grab_focus();
             }
             Self::Enum(fuzzy) => {
@@ -438,7 +441,8 @@ fn resolve_select_options(source: &Select, cancel: &AtomicBool) -> Result<Vec<St
 }
 
 /// Build the widget for a resolved option list inside `row` (fuzzy select,
-/// or a free-text entry when no options were produced).
+/// or a text entry when no options were produced; a `dir` source still only
+/// takes a directory there).
 fn build_resolved_select(
     row: &GtkBox,
     options: &[String],
@@ -447,12 +451,21 @@ fn build_resolved_select(
     unmatched: Unmatched,
 ) -> VariableWidget {
     if options.is_empty() {
+        let is_dir = unmatched == Unmatched::UseDir;
         let entry = Entry::builder()
             .css_classes(["variable-entry"])
-            .placeholder_text(var_name)
+            .placeholder_text(if is_dir {
+                "No directories found, type a path"
+            } else {
+                var_name
+            })
             .build();
         row.append(&entry);
-        VariableWidget::Text(entry)
+        if is_dir {
+            VariableWidget::Dir(entry)
+        } else {
+            VariableWidget::Text(entry)
+        }
     } else {
         build_fuzzy_select(row, options, metrics, unmatched)
     }

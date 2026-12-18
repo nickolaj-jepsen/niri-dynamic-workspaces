@@ -503,6 +503,28 @@ test_form_offers_text_after_command_timeout() {
     until_true has_ws "dyn-5 late"
 }
 
+test_form_checks_path_without_dir_options() {
+    local dir
+    dir=$("$h" run mktemp -d) && mkdir "$dir/empty" "$dir/project" || return 1
+    add_config <<EOF || return 1
+[workspace.5]
+template = "delta"
+
+[template.delta]
+programs = ["true"]
+
+[template.delta.variables.path]
+name = "Path"
+type = "dir"
+dirs = ["$dir/empty"]
+EOF
+    "$h" overlay switch && "$h" type 5 || return 1
+    "$h" type "$dir/nope" && "$h" type -k Return || return 1
+    "$h" open && ! wm_has 5 || return 1
+    "$h" type -M ctrl -k a -m ctrl && "$h" type "$dir/project" && "$h" type -k Return || return 1
+    until_true has_ws "dyn-5 project"
+}
+
 test_overlay_escape_closes() {
     "$h" overlay switch || return 1
     "$h" escape || return 1
@@ -912,6 +934,7 @@ tests=(
     cli_cwd_follows_delete_and_rename
     cli_cwd_missing_directory_fails
     form_click_picks_option
+    form_checks_path_without_dir_options
     form_takes_typed_command_value
     form_escape_stops_slow_command
     form_offers_text_after_command_timeout
