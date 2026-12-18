@@ -22,6 +22,10 @@ pub(super) struct KeyboardMetrics {
 /// always counted, so keys keep their size when a refresh adds or drops it.
 const CONTENT_HEIGHT_IN_KEYS: f64 = 7.0;
 
+/// Smallest font size in pixels of text outside the cards. A card has no room
+/// for a floor: at the smallest key, `--font-name` already fills it.
+const MIN_FONT_SIZE: i32 = 11;
+
 impl KeyboardMetrics {
     /// Compute key size so the keyboard fills ~80% of the monitor width, or
     /// less when the grid view would not fit in ~90% of its height.
@@ -88,12 +92,12 @@ impl KeyboardMetrics {
             kph = ks / 10,
             fc = ks * 32 / 100,
             fn_ = ks * 13 / 100,
-            fd = ks * 10 / 100,
+            fd = (ks * 10 / 100).max(MIN_FONT_SIZE),
             sg = ks / 5,
-            ft = ks * 14 / 100,
+            ft = (ks * 14 / 100).max(MIN_FONT_SIZE),
             tph = ks / 6,
             tr = ks / 12,
-            ff = ks * 15 / 100,
+            ff = (ks * 15 / 100).max(MIN_FONT_SIZE),
             omw = ks * 19 / 10,
         )
     }
@@ -188,6 +192,26 @@ mod tests {
             assert_eq!(m.key_size, key_size, "{width}x{height}");
             assert!(f64::from(m.key_size) * CONTENT_HEIGHT_IN_KEYS <= f64::from(height));
         }
+    }
+
+    #[test]
+    fn small_keys_keep_text_outside_cards_legible() {
+        let css = |key_size| {
+            let metrics = KeyboardMetrics {
+                key_size,
+                key_gap: 6,
+                layout: &LAYOUT_QWERTY,
+            };
+            metrics.scaled_css_variables()
+        };
+        let small = css(48);
+        for name in ["detail", "tab", "footer"] {
+            let floor = format!("--font-{name}: {MIN_FONT_SIZE}px;");
+            assert!(small.contains(&floor), "{small}");
+        }
+        // Still 13% of the key, which CARD_NAME_MAX_CHARS relies on.
+        assert!(small.contains("--font-name: 6px;"), "{small}");
+        assert!(css(200).contains("--font-detail: 20px;"));
     }
 
     #[test]

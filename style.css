@@ -1,4 +1,7 @@
-/* Colours and sizes are custom properties on `window`: themes/ set the primaries (--bg, --fg,
+/* Secondary text is dimmed by opacity, but no further than a contrast of 3:1 in any palette;
+   a test in ui/theme.rs measures it.
+
+   Colours and sizes are custom properties on `window`: themes/ set the primaries (--bg, --fg,
    --accent, --urgent, --danger), the rest derive below; sizes come from ui/metrics.rs. */
 
 window {
@@ -80,21 +83,29 @@ window.mode-switch .workspace-card.static.empty {
     font-size: var(--font-char);
 }
 
-.card-name,
-.card-app {
+.card-name {
     font-size: var(--font-name);
-    opacity: 0.7;
+    opacity: 0.85;
 }
 
-/* Tells an app from a title. */
+/* Italic to tell an app from a title. */
 .card-app {
+    font-size: var(--font-name);
     font-style: italic;
+    opacity: 0.8;
 }
 
 /* As small as a second line under the name leaves room for at any key size. */
 .card-output {
     font-size: calc(var(--font-name) * 0.85);
-    opacity: 0.7;
+    opacity: 0.8;
+}
+
+/* Text on a filled card has too little contrast to spare any. */
+.workspace-card.focused label,
+.workspace-card.urgent label,
+.workspace-card.confirm label {
+    opacity: 1;
 }
 
 /* --- Mode tabs (bottom bar) --- */
@@ -112,7 +123,7 @@ window.mode-switch .workspace-card.static.empty {
     font-size: var(--font-tab);
     padding: var(--key-pad-v) var(--tab-pad-h);
     border-radius: var(--tab-radius);
-    color: color-mix(in srgb, var(--card-fg) 50%, transparent);
+    color: color-mix(in srgb, var(--card-fg) 80%, transparent);
 }
 
 .mode-tab.active.switch,
@@ -135,7 +146,7 @@ window.mode-switch .workspace-card.static.empty {
 .hint {
     font-size: var(--font-footer);
     color: var(--card-fg);
-    opacity: 0.5;
+    opacity: 0.75;
 }
 
 .hint.confirm {
@@ -199,15 +210,20 @@ window.mode-switch .workspace-card.static.empty {
     background-color: color-mix(in srgb, var(--accent-fg) 15%, transparent);
 }
 
+/* Text outside the cards has room to stay legible on a small monitor, as --font-detail does. */
 .template-name {
     font-weight: bold;
-    font-size: var(--font-name);
+    font-size: max(var(--font-name), var(--font-detail));
 }
 
 .template-programs {
     font-size: var(--font-detail);
     font-style: italic;
-    opacity: 0.5;
+    opacity: 0.8;
+}
+
+.template-option.selected .template-programs {
+    opacity: 1;
 }
 
 /* --- Variable input form --- */
@@ -232,15 +248,15 @@ window.mode-switch .workspace-card.static.empty {
 }
 
 .variable-label {
-    font-size: var(--font-name);
+    font-size: max(var(--font-name), var(--font-detail));
     font-weight: bold;
-    opacity: 0.7;
+    opacity: 0.8;
     margin-bottom: var(--key-pad-v);
 }
 
 /* Entries would otherwise keep the GTK theme's colours under another palette. */
 .variable-entry {
-    font-size: var(--font-name);
+    font-size: max(var(--font-name), var(--font-detail));
     background-color: color-mix(in srgb, var(--card-fg) 10%, transparent);
     color: var(--card-fg);
     caret-color: var(--card-fg);
@@ -250,7 +266,9 @@ window.mode-switch .workspace-card.static.empty {
 }
 
 .variable-entry > text > placeholder {
-    color: color-mix(in srgb, var(--card-fg) 50%, transparent);
+    color: color-mix(in srgb, var(--card-fg) 85%, transparent);
+    font-style: italic;
+    opacity: 1; /* GTK's own theme halves it. */
 }
 
 .variable-entry > text > selection {
@@ -265,7 +283,7 @@ window.mode-switch .workspace-card.static.empty {
 }
 
 .fuzzy-option {
-    font-size: var(--font-name);
+    font-size: max(var(--font-name), var(--font-detail));
     padding: var(--key-pad-v) var(--key-pad-h);
     border-radius: var(--key-radius);
     transition: 150ms ease;
@@ -279,5 +297,5 @@ window.mode-switch .workspace-card.static.empty {
 .fuzzy-more {
     font-size: var(--font-detail);
     padding: var(--key-pad-v) var(--key-pad-h);
-    opacity: 0.6;
+    opacity: 0.8;
 }

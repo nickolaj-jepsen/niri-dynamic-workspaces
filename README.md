@@ -388,7 +388,7 @@ window {
 }
 ```
 
-[`themes/dark.css`](themes/dark.css) is a complete palette to copy from. To contribute one, add `themes/<name>.css` — every file there becomes a built-in name — and run `just render-themes`.
+[`themes/dark.css`](themes/dark.css) is a complete palette to copy from. To contribute one, add `themes/<name>.css` — every file there becomes a built-in name — and run `just render-themes`. A test fails when its secondary text has a contrast below 3:1.
 
 #### Variables
 
@@ -414,7 +414,7 @@ All variables are set on `window`. The five primaries are enough for a full them
 
 Under `theme = "gtk"`, `--card-bg`, `--card-fg`, `--accent-fg`, `--accent-text` and `--urgent-fg` come from the GTK theme instead.
 
-Sizes scale with the monitor and are regenerated on every open, but a theme file wins over them: `--key-radius`, `--key-margin`, `--key-pad-v`, `--key-pad-h`, `--section-gap`, `--tab-radius`, `--tab-pad-h`, `--option-min-width`, and the font sizes `--font-char`, `--font-name`, `--font-detail`, `--font-tab`, `--font-footer`.
+Sizes scale with the monitor and are regenerated on every open, but a theme file wins over them: `--key-radius`, `--key-margin`, `--key-pad-v`, `--key-pad-h`, `--section-gap`, `--tab-radius`, `--tab-pad-h`, `--option-min-width`, and the font sizes `--font-char`, `--font-name`, `--font-detail`, `--font-tab`, `--font-footer`. The last three are never generated below 11 px, and `--font-name` falls back to `--font-detail` outside the cards when it is smaller.
 
 ```css
 window { --key-radius: 0; --backdrop-bg: rgba(0, 0, 0, 0.6); }
