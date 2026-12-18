@@ -352,6 +352,35 @@ impl ResolvedConfig {
             .map_or(self.default_programs.as_slice(), Vec::as_slice)
     }
 
+    /// The executable of every configured program with the table it is in.
+    /// Left out where a template variable decides it.
+    pub fn executables(&self) -> Vec<(String, String)> {
+        let mut keys: Vec<_> = self.workspace_programs.iter().collect();
+        keys.sort_by_key(|(ch, _)| **ch);
+        let general = [("[general]".to_string(), &self.default_programs)];
+        let tables = general
+            .into_iter()
+            .chain(
+                keys.into_iter()
+                    .map(|(ch, p)| (format!("[workspace.{ch}]"), p)),
+            )
+            .chain(
+                self.templates
+                    .iter()
+                    .map(|t| (format!("[template.{}]", t.name), &t.programs)),
+            );
+        tables
+            .flat_map(|(table, programs)| programs.iter().map(move |p| (table.clone(), p)))
+            .filter_map(|(table, program)| {
+                let argv = build_argv(program, &HashMap::new()).ok()?;
+                let executable = argv.into_iter().next()?;
+                extract_variable_references(&executable)
+                    .is_empty()
+                    .then_some((table, executable))
+            })
+            .collect()
+    }
+
     /// Whether the template picker should be shown for a given workspace key.
     ///
     /// Returns `true` when the picker has templates to offer and the key has neither
@@ -1612,6 +1641,44 @@ mod tests {
         assert_eq!(workspace_name("dyn-", 'a'), "dyn-a");
         assert_eq!(workspace_name("ws-", '1'), "ws-1");
         assert_eq!(workspace_name("", 'z'), "z");
+    }
+
+    // --- executables ---
+
+    #[test]
+    fn executables_name_their_table_and_skip_placeholders() {
+        let (config, _) = resolve_toml(
+            r#"
+[general]
+default_programs = ["kitty --hold", ""]
+
+[workspace.b]
+programs = ["'/opt/my app/run' x"]
+
+[workspace.a]
+programs = ["firefox"]
+
+[template.dev]
+programs = ["{{ editor }} .", "~/bin/{{editor}}", "code {{editor}}"]
+
+[template.dev.variables.editor]
+name = "Editor"
+"#,
+        );
+        let executables = config.executables();
+        let executables: Vec<(&str, &str)> = executables
+            .iter()
+            .map(|(table, program)| (table.as_str(), program.as_str()))
+            .collect();
+        assert_eq!(
+            executables,
+            [
+                ("[general]", "kitty"),
+                ("[workspace.a]", "firefox"),
+                ("[workspace.b]", "/opt/my app/run"),
+                ("[template.dev]", "code"),
+            ]
+        );
     }
 
     // --- parse_workspace_char ---

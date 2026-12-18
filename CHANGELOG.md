@@ -17,6 +17,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - `switch KEY --ask` opens the overlay on the template form or picker a new workspace still needs, with any `--var` values filled in, so a keybind can open a template's form directly. An existing workspace is focused as before.
 - A desktop notification shows the error when a delete fails after the overlay has closed, or when `switch`, `delete` or `move-window KEY` fails without a terminal, as from a keybind.
 - A program of a new workspace that is not installed is named in a desktop notification and on stderr once it has had 15 s to open a window, instead of leaving the workspace empty without a reason.
+- `check` notes each configured program that is not on `PATH` or an existing executable, when run inside a niri or Umbriel session. A note does not change the exit status, so the Home Manager build is unaffected.
 
 ### Changed
 

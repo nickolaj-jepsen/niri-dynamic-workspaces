@@ -910,6 +910,20 @@ test_check_reports_problems() {
     [[ $status == 1 && $err == *"config error:"* ]]
 }
 
+# A note leaves the exit status alone, and outside a session nothing is looked up.
+test_check_notes_missing_programs() {
+    local config err
+    config=$(config_toml)
+    add_config <<'EOF' || return 1
+[workspace.e]
+programs = ["no-such-program -x", "sh -c true"]
+EOF
+    err=$("$h" app check 2>&1 >/dev/null) || return 1
+    [[ $err == "note: [workspace.e]: program 'no-such-program' was not found" ]] || return 1
+    err=$(env -i "$bin" check --config "$config" 2>&1 >/dev/null) && [[ -z $err ]] || return 1
+    "$h" overlay switch && ! "$h" logs 40 | grep -q "no-such-program"
+}
+
 test_overlay_delete_mode() {
     "$h" app switch d && "$h" app switch a || return 1
     until_true has_ws dyn-d || return 1
@@ -1103,6 +1117,7 @@ tests=(
     held_key_does_not_confirm_delete
     broken_config_still_opens
     check_reports_problems
+    check_notes_missing_programs
     daemon_serves_invocations
     daemon_forwards_errors_to_caller
     unknown_key_reaches_caller_via_daemon

@@ -452,7 +452,7 @@ Variable and class names are covered by semver. The widget tree between them is 
 - **`niri-dynamic-workspaces delete`** — opens the delete overlay (press key to delete; a workspace with windows needs a second press, see `confirm_delete`)
 - **`niri-dynamic-workspaces move-window`** — opens the move-window overlay (press a key to move the window that was focused when it opened)
 - **`niri-dynamic-workspaces daemon`** — starts as a background daemon (no overlay shown)
-- **`niri-dynamic-workspaces check`** — lists config problems and exits non-zero if there are any; needs no display
+- **`niri-dynamic-workspaces check`** — lists config problems and exits non-zero if there are any; needs no display. In a niri or Umbriel session it also notes programs that are not installed (see [Troubleshooting](#troubleshooting))
 - **`niri-dynamic-workspaces rename <KEY|focused> [TITLE]`** — sets the title of an existing dynamic workspace, or clears it when TITLE is omitted or empty (see [Renaming](#renaming))
 
 Every command takes `-c/--config FILE` to read another config file.
@@ -631,6 +631,13 @@ the invoking terminal; a file that does not parse falls back to the defaults.
 module, the same problems fail the build (see `checkConfig`). The daemon logs to
 stderr, which for the Home Manager service is
 `journalctl --user -u niri-dynamic-workspaces`.
+
+`check` also prints a note for each program in `default_programs`, a workspace
+or a template whose command is neither on your `PATH` nor an existing
+executable. A note does not change the exit status, and a command that is
+itself a `{{variable}}` is skipped. It only looks when `NIRI_SOCKET` or
+`UMBRIEL_SOCKET` is set: the Home Manager build runs `check` in a sandbox where
+no program is installed.
 
 A failure that would otherwise go unseen is also shown as a desktop
 notification, if a notification daemon is running: a delete that fails after

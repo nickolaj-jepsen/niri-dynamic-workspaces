@@ -282,11 +282,17 @@ fn notify_before_start(command: Option<&Command>, error: &anyhow::Error) {
 /// Load the config at `path` (or the default location), send each problem
 /// to `report`, and return the exit status: 1 if there were any.
 ///
-/// Needs no display or bus, so it can run in a build sandbox.
+/// Needs no display or bus, so it can run in a build sandbox. Programs are
+/// only looked for in a compositor's session: a sandbox has none of them.
 fn check_config(path: Option<&Path>, report: impl Fn(&str), out: impl Fn(&str)) -> i32 {
     let cfg = config::load_config(path);
     for d in &cfg.diagnostics {
         report(&d.to_string());
+    }
+    if in_session() {
+        for note in missing_program_notes(&cfg, programs::is_missing) {
+            report(&note);
+        }
     }
     if !cfg.diagnostics.is_empty() {
         return 1;
@@ -301,6 +307,27 @@ fn check_config(path: Option<&Path>, report: impl Fn(&str), out: impl Fn(&str)) 
         None => {}
     }
     0
+}
+
+fn in_session() -> bool {
+    ["NIRI_SOCKET", "UMBRIEL_SOCKET"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|socket| !socket.is_empty()))
+}
+
+/// A note for each configured program that `is_missing`. Not a config
+/// problem: it may be installed later, or on the compositor's `PATH` only.
+fn missing_program_notes(
+    cfg: &config::ResolvedConfig,
+    is_missing: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut missing = cfg.executables();
+    missing.retain(|(_, program)| is_missing(program));
+    missing.dedup();
+    missing
+        .iter()
+        .map(|(table, program)| format!("note: {table}: program '{program}' was not found"))
+        .collect()
 }
 
 /// Set or clear the title of the `target` workspace, send each message to
@@ -831,6 +858,27 @@ mod tests {
             |msg| printed.borrow_mut().push(msg.to_string()),
         );
         (status, reported.into_inner(), printed.into_inner())
+    }
+
+    #[test]
+    fn missing_programs_are_noted_once_per_table() {
+        let (cfg, _) = config::resolve_toml(
+            r#"
+[general]
+default_programs = ["foot"]
+[workspace.a]
+programs = ["typo one", "typo two", "foot"]
+[workspace.b]
+programs = ["typo"]
+"#,
+        );
+        assert_eq!(
+            missing_program_notes(&cfg, |program| program == "typo"),
+            [
+                "note: [workspace.a]: program 'typo' was not found",
+                "note: [workspace.b]: program 'typo' was not found",
+            ]
+        );
     }
 
     #[test]
