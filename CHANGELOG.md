@@ -18,6 +18,8 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - A desktop notification shows the error when a delete fails after the overlay has closed, or when `switch`, `delete` or `move-window KEY` fails without a terminal, as from a keybind.
 - A program of a new workspace that is not installed is named in a desktop notification and on stderr once it has had 15 s to open a window, instead of leaving the workspace empty without a reason.
 - `check` notes each configured program that is not on `PATH` or an existing executable, when run inside a niri or Umbriel session. A note does not change the exit status, so the Home Manager build is unaffected.
+- A workspace without a title or configured name shows its active window's app on its card, and how many more windows it has (`firefox +2`); the tooltip has the full app id. Set `general.show_apps = false` to turn it off. Theme files can style it as `.card-app`.
+- With several monitors, the card of a workspace on another one names that monitor (`.card-output`).
 
 ### Changed
 
@@ -31,6 +33,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - The daemon's `auto_delete_empty` cleanup no longer removes a workspace you switch to while it is removing others.
 - An empty `name` in a `[workspace.KEY]` table counts as unset instead of hiding the workspace's title on its card.
 - Config problems are listed in the order of the file instead of a random one.
+- A long title no longer widens its card and pushes the keys beside it out of line.
 
 ## [0.13.0] - 2026-09-23
 

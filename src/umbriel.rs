@@ -1180,6 +1180,8 @@ impl Backend for Client {
             .into_iter()
             .filter(|w| !w.pinned && !w.workspace.is_empty())
             .map(|w| Window {
+                id: ids.id(true, &w.id),
+                app_id: (!w.app_id.is_empty()).then_some(w.app_id),
                 workspace_id: Some(ids.id(false, &w.workspace)),
                 is_urgent: false, // Umbriel exposes aggregate urgency on the workspace.
             })
@@ -2247,6 +2249,20 @@ mod tests {
         });
         assert_eq!(columns, ["kitty", "editor"]);
         assert_eq!(fake.world().focused().id, "OUT-2:2");
+    }
+
+    #[test]
+    fn windows_carry_their_app_and_the_id_the_workspace_names() {
+        let (client, fake, _) = session("apps");
+        switch(&client, "dyn-a", &[]).unwrap();
+        fake.world().open_app("dyn-a", "kitty");
+        let workspaces = client.list_workspaces().unwrap();
+        let ws = workspaces.iter().find(|ws| ws.is_focused).unwrap();
+        let windows = client.list_windows().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].app_id.as_deref(), Some("kitty"));
+        assert_eq!(windows[0].workspace_id, Some(ws.id));
+        assert_eq!(Some(windows[0].id), ws.active_window_id);
     }
 
     #[test]

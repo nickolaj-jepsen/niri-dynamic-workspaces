@@ -25,7 +25,9 @@ use crate::backend;
 use crate::config::ResolvedConfig;
 use crate::notify;
 
-use cards::{build_keyboard, build_static_workspace_row, DynWorkspaceInfo, GridModel};
+use cards::{
+    build_keyboard, build_static_workspace_row, window_count_text, DynWorkspaceInfo, GridModel,
+};
 use keys::KeyVariant;
 use metrics::{apply_scaled_css, find_monitor_for_output, KeyboardMetrics};
 use picker::{create_from_template, show_template_picker};
@@ -764,14 +766,10 @@ fn needs_confirmation(enabled: bool, ch: char, window_count: usize, armed: Optio
 
 /// The footer's first hint while the delete of `ch` is armed.
 fn confirm_delete_hint(ch: char, window_count: usize) -> String {
-    let windows = if window_count == 1 {
-        "window"
-    } else {
-        "windows"
-    };
     format!(
-        "press {} again to close {window_count} {windows}",
-        display_key_char(ch)
+        "press {} again to close {}",
+        display_key_char(ch),
+        window_count_text(window_count)
     )
 }
 

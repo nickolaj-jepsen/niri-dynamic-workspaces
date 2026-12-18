@@ -117,6 +117,7 @@ struct GeneralConfig {
     layout: String,
     hover_preview: bool,
     hide_empty_static: bool,
+    show_apps: bool,
     inhibit_compositor_shortcuts: bool,
     confirm_delete: bool,
     alt_variants: bool,
@@ -132,6 +133,7 @@ impl Default for GeneralConfig {
             layout: "qwerty".to_string(),
             hover_preview: true,
             hide_empty_static: false,
+            show_apps: true,
             inhibit_compositor_shortcuts: true,
             confirm_delete: true,
             alt_variants: false,
@@ -184,6 +186,8 @@ pub struct ResolvedConfig {
     pub hover_preview: bool,
     /// Hide windowless workspaces from the static row (focused/urgent stay).
     pub hide_empty_static: bool,
+    /// Name the app on a card that has no other name.
+    pub show_apps: bool,
     /// Suppress compositor keybinds while the overlay is open, so a held
     /// Mod+<key> reaches the overlay instead of firing niri binds.
     pub inhibit_compositor_shortcuts: bool,
@@ -1016,6 +1020,7 @@ impl Config {
             auto_delete_empty: self.general.auto_delete_empty,
             hover_preview: self.general.hover_preview,
             hide_empty_static: self.general.hide_empty_static,
+            show_apps: self.general.show_apps,
             inhibit_compositor_shortcuts: self.general.inhibit_compositor_shortcuts,
             confirm_delete: self.general.confirm_delete,
             alt_variants: self.general.alt_variants,
@@ -1481,6 +1486,7 @@ const GENERAL_KEYS: &[&str] = &[
     "layout",
     "hover_preview",
     "hide_empty_static",
+    "show_apps",
     "inhibit_compositor_shortcuts",
     "confirm_delete",
     "alt_variants",
@@ -1812,6 +1818,7 @@ name = "Editor"
         assert_eq!(resolved.theme, Theme::default());
         assert!(resolved.templates.is_empty());
         assert!(!resolved.hide_empty_static);
+        assert!(resolved.show_apps);
         assert!(resolved.inhibit_compositor_shortcuts);
         assert!(resolved.confirm_delete);
         assert!(!resolved.alt_variants);
@@ -1871,6 +1878,20 @@ name = "Editor"
         let (resolved, warnings) = config.resolve();
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(resolved.hide_empty_static);
+    }
+
+    #[test]
+    fn resolve_show_apps_disabled() {
+        let config = Config {
+            general: GeneralConfig {
+                show_apps: false,
+                ..GeneralConfig::default()
+            },
+            ..Config::default()
+        };
+        let (resolved, warnings) = config.resolve();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(!resolved.show_apps);
     }
 
     #[test]
@@ -3106,6 +3127,7 @@ auto_delete_empty = false
 layout = "dvorak"
 hover_preview = false
 hide_empty_static = true
+show_apps = false
 inhibit_compositor_shortcuts = false
 confirm_delete = false
 alt_variants = true
@@ -4093,6 +4115,7 @@ type = "text"
             auto_delete_empty: true,
             hover_preview: true,
             hide_empty_static: false,
+            show_apps: true,
             inhibit_compositor_shortcuts: true,
             confirm_delete: true,
             alt_variants: false,

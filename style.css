@@ -80,8 +80,20 @@ window.mode-switch .workspace-card.static.empty {
     font-size: var(--font-char);
 }
 
-.card-name {
+.card-name,
+.card-app {
     font-size: var(--font-name);
+    opacity: 0.7;
+}
+
+/* Tells an app from a title. */
+.card-app {
+    font-style: italic;
+}
+
+/* As small as a second line under the name leaves room for at any key size. */
+.card-output {
+    font-size: calc(var(--font-name) * 0.85);
     opacity: 0.7;
 }
 

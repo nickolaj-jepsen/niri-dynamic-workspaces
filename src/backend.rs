@@ -69,6 +69,9 @@ impl From<niri_ipc::Workspace> for Workspace {
 
 #[derive(Clone, Debug)]
 pub struct Window {
+    pub id: u64,
+    /// `None` when the window has not set one.
+    pub app_id: Option<String>,
     pub workspace_id: Option<u64>,
     pub is_urgent: bool,
 }
@@ -76,6 +79,8 @@ pub struct Window {
 impl From<niri_ipc::Window> for Window {
     fn from(w: niri_ipc::Window) -> Self {
         Self {
+            id: w.id,
+            app_id: w.app_id.filter(|id| !id.is_empty()),
             workspace_id: w.workspace_id,
             is_urgent: w.is_urgent,
         }

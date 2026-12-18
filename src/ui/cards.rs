@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, EventControllerMotion, GestureClick, Label, Orientation};
+use gtk4::{
+    Align, Box as GtkBox, EventControllerMotion, GestureClick, Label, Orientation, Overlay,
+};
 
 use crate::backend;
 use crate::config::ResolvedConfig;
@@ -27,6 +29,9 @@ pub(super) struct StaticWorkspaceInfo {
     is_active: bool,
     is_urgent: bool,
     is_empty: bool,
+    window_count: usize,
+    /// As on [`DynWorkspaceInfo`], for an unnamed workspace.
+    app: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -48,6 +53,10 @@ pub(super) struct DynWorkspaceInfo {
     /// Windows on the live workspace.
     pub(super) window_count: usize,
     pub(super) name: Option<String>,
+    /// App id that stands for an unnamed live workspace on its card: its
+    /// active window's, else its first one's. Empty when no window has one,
+    /// and `None` when the card shows no app.
+    pub(super) app: Option<String>,
     pub(super) ws_name: Option<String>,
     /// Id of the live workspace; `None` when it does not exist.
     pub(super) ws_id: Option<u64>,
@@ -66,6 +75,7 @@ impl DynWorkspaceInfo {
             is_empty: false,
             window_count: 0,
             name: None,
+            app: None,
             ws_name: None,
             ws_id: None,
             output: None,
@@ -89,6 +99,24 @@ fn window_counts(windows: &[backend::Window]) -> HashMap<u64, usize> {
         *counts.entry(id).or_insert(0) += 1;
     }
     counts
+}
+
+/// The app id that stands for `ws`, empty when no window on it has one;
+/// `None` when it holds no windows or `show_apps` is off.
+fn workspace_app(
+    ws: &backend::Workspace,
+    windows: &[backend::Window],
+    config: &ResolvedConfig,
+) -> Option<String> {
+    if !config.show_apps {
+        return None;
+    }
+    // By id: niri lists windows in no particular order, which would rebuild the grid.
+    windows
+        .iter()
+        .filter(|w| w.workspace_id == Some(ws.id))
+        .min_by_key(|w| (w.app_id.is_none(), Some(w.id) != ws.active_window_id, w.id))
+        .map(|w| w.app_id.clone().unwrap_or_default())
 }
 
 fn build_dyn_workspace_infos(
@@ -137,6 +165,10 @@ fn build_dyn_workspace_infos(
                 is_static: false,
                 is_empty: count_on(ws.id) == 0,
                 window_count: count_on(ws.id),
+                app: name
+                    .is_none()
+                    .then(|| workspace_app(ws, windows, config))
+                    .flatten(),
                 name,
                 ws_name: Some(ws_name.clone()),
                 ws_id: Some(ws.id),
@@ -172,6 +204,7 @@ fn build_dyn_workspace_infos(
                 .is_some_and(|n| backend::current().same_workspace_name(n, target))
         });
         let is_focused = live.is_some_and(|ws| Some(ws.id) == focused_ws_id);
+        let name = config.workspace_names.get(&ch).cloned();
         infos.push(DynWorkspaceInfo {
             char_id: ch,
             is_focused,
@@ -181,7 +214,10 @@ fn build_dyn_workspace_infos(
             is_static: true,
             is_empty: live.is_some_and(|ws| count_on(ws.id) == 0),
             window_count: live.map_or(0, |ws| count_on(ws.id)),
-            name: config.workspace_names.get(&ch).cloned(),
+            app: live
+                .filter(|_| name.is_none())
+                .and_then(|ws| workspace_app(ws, windows, config)),
+            name,
             ws_name: Some(target.clone()),
             ws_id: live.map(|ws| ws.id),
             output: live.and_then(|ws| ws.output.clone()),
@@ -261,6 +297,12 @@ fn build_static_workspace_infos(
             is_active: !ws.is_focused && ws.is_active,
             is_urgent: ws.is_urgent || urgent_ws_ids.contains(&ws.id),
             is_empty: !counts.contains_key(&ws.id),
+            window_count: counts.get(&ws.id).copied().unwrap_or(0),
+            app: ws
+                .name
+                .is_none()
+                .then(|| workspace_app(ws, windows, config))
+                .flatten(),
         })
         .collect()
 }
@@ -294,7 +336,8 @@ fn build_full_keyboard_info(
 }
 
 /// Everything the grid view renders from niri's state, compared to skip
-/// refreshes that change no card. Window titles are not part of it.
+/// refreshes that change no card. Window titles are not part of it: only app
+/// ids are, and only those a card shows.
 #[derive(Debug, PartialEq)]
 pub(super) struct GridModel {
     pub(super) keyboard: Rc<HashMap<char, DynWorkspaceInfo>>,
@@ -397,11 +440,14 @@ fn build_card_shell(classes: Vec<&str>, key_size: i32) -> (GtkBox, GtkBox) {
     let inner = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(0)
-        .vexpand(true)
         .valign(Align::Center)
         .halign(Align::Center)
         .build();
-    card.append(&inner);
+    // An overlay does not measure what it shows, so long text cannot widen the
+    // card and push its row out of line.
+    let frame = Overlay::builder().vexpand(true).build();
+    frame.add_overlay(&inner);
+    card.append(&frame);
 
     (card, inner)
 }
@@ -409,6 +455,69 @@ fn build_card_shell(classes: Vec<&str>, key_size: i32) -> (GtkBox, GtkBox) {
 /// Characters per line of a card's name. `--font-name` is 13% of the key and
 /// `--key-pad-h` 10%, so about 11 fit at any key size; 10 leaves a margin.
 const CARD_NAME_MAX_CHARS: i32 = 10;
+
+/// The short form of an app id: the last part of a reverse-DNS one
+/// (`org.gnome.Nautilus`), and any other id as it is.
+fn short_app_id(app_id: &str) -> &str {
+    let parts: Vec<&str> = app_id.split('.').collect();
+    let is_reverse_dns = parts.len() > 2
+        && parts.iter().all(|part| !part.is_empty())
+        && parts[0].chars().all(|c| c.is_ascii_lowercase());
+    match parts.as_slice() {
+        // `org.telegram.desktop`
+        [.., app, "desktop"] if is_reverse_dns => app,
+        [.., app] if is_reverse_dns => app,
+        _ => app_id,
+    }
+}
+
+pub(super) fn window_count_text(count: usize) -> String {
+    let windows = if count == 1 { "window" } else { "windows" };
+    format!("{count} {windows}")
+}
+
+/// What an unnamed card shows for its windows: `firefox +2`, or only their
+/// number when none has an app id.
+fn app_text(app_id: &str, window_count: usize) -> String {
+    match (short_app_id(app_id), window_count) {
+        ("", count) => window_count_text(count),
+        (app, 0 | 1) => app.to_owned(),
+        (app, count) => format!("{app} +{}", count - 1),
+    }
+}
+
+/// The output a card names: its workspace's, when that is not the one shown.
+fn other_output<'a>(info: &'a DynWorkspaceInfo, shown: Option<&str>) -> Option<&'a str> {
+    let output = info.output.as_deref()?;
+    (shown? != output).then_some(output)
+}
+
+/// A card's line under its title, of at most `lines` lines.
+fn card_label(text: &str, class: &str, lines: i32) -> Label {
+    Label::builder()
+        .label(text)
+        .css_classes([class])
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .lines(lines)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(CARD_NAME_MAX_CHARS)
+        .justify(gtk4::Justification::Center)
+        .build()
+}
+
+/// Name the app on a card without a name, with the full id in the card's tooltip.
+fn add_app(card: &GtkBox, inner: &GtkBox, app_id: &str, window_count: usize, lines: i32) {
+    let label = card_label(&app_text(app_id, window_count), "card-app", lines);
+    // Keeps the window count at the end of a long one.
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    inner.append(&label);
+    let count = window_count_text(window_count);
+    card.set_tooltip_text(Some(&match app_id {
+        "" => count,
+        _ => format!("{app_id}\n{count}"),
+    }));
+}
 
 /// Show the label's full text as a tooltip while it is ellipsized.
 fn tooltip_when_ellipsized(label: &Label) {
@@ -480,19 +589,20 @@ fn build_key_widget(
         .build();
     inner.append(&char_label);
 
+    // A card has room for two lines under its title.
+    let output = other_output(info, ctx.focused_output.as_deref());
+    let lines = if output.is_some() { 1 } else { 2 };
     if let Some(ref name) = info.name {
-        let name_label = Label::builder()
-            .label(name)
-            .css_classes(["card-name"])
-            .wrap(true)
-            .wrap_mode(gtk4::pango::WrapMode::WordChar)
-            .lines(2)
-            .ellipsize(gtk4::pango::EllipsizeMode::End)
-            .max_width_chars(CARD_NAME_MAX_CHARS)
-            .justify(gtk4::Justification::Center)
-            .build();
+        let name_label = card_label(name, "card-name", lines);
         tooltip_when_ellipsized(&name_label);
         inner.append(&name_label);
+    } else if let Some(ref app) = info.app {
+        add_app(&key_box, &inner, app, info.window_count, lines);
+    }
+    if let Some(output) = output {
+        let output_label = card_label(output, "card-output", 1);
+        tooltip_when_ellipsized(&output_label);
+        inner.append(&output_label);
     }
 
     // Click handler
@@ -587,6 +697,9 @@ fn build_static_card(
         .build();
     tooltip_when_ellipsized(&name_label);
     inner.append(&name_label);
+    if let Some(ref app) = info.app {
+        add_app(&card, &inner, app, info.window_count, 2);
+    }
 
     if !is_disabled {
         let id = info.id;
@@ -902,6 +1015,118 @@ pub(super) mod tests {
         // 'c' — neither
         assert!(!infos[2].is_focused);
         assert!(!infos[2].is_active);
+    }
+
+    // --- app names ---
+
+    #[test]
+    fn short_app_id_keeps_the_telling_part() {
+        for (id, short) in [
+            ("firefox", "firefox"),
+            ("org.gnome.Nautilus", "Nautilus"),
+            ("com.mitchellh.ghostty", "ghostty"),
+            ("com.github.wwmm.easyeffects", "easyeffects"),
+            ("org.telegram.desktop", "telegram"),
+            ("steam_app_1234", "steam_app_1234"),
+            // Dots that separate no domain.
+            ("gimp-2.10", "gimp-2.10"),
+            ("Minecraft 1.20.1", "Minecraft 1.20.1"),
+            (
+                "chrome-app.slack.com__-Default",
+                "chrome-app.slack.com__-Default",
+            ),
+            ("main.py", "main.py"),
+            ("org.gnome.", "org.gnome."),
+            ("..", ".."),
+            ("", ""),
+        ] {
+            assert_eq!(short_app_id(id), short, "{id}");
+        }
+    }
+
+    #[test]
+    fn app_text_counts_the_other_windows() {
+        assert_eq!(app_text("firefox", 1), "firefox");
+        assert_eq!(app_text("org.gnome.Nautilus", 3), "Nautilus +2");
+        assert_eq!(app_text("", 1), "1 window");
+        assert_eq!(app_text("", 2), "2 windows");
+    }
+
+    /// The app on the card of workspace 10, whose active window is `active`.
+    fn app_of(active: Option<u64>, windows: &[backend::Window]) -> Option<String> {
+        let mut ws = test_workspace(10, Some("dyn-a"), true);
+        ws.active_window_id = active;
+        let infos = build_dyn_workspace_infos(&[ws], windows, &default_test_config());
+        infos[0].app.clone()
+    }
+
+    #[test]
+    fn unnamed_card_shows_the_active_app_else_the_first() {
+        let windows = [
+            test_window(3, 10, "slack"),
+            test_window(2, 10, "kitty"),
+            test_window(1, 20, "firefox"),
+        ];
+        assert_eq!(app_of(Some(3), &windows).as_deref(), Some("slack"));
+        assert_eq!(app_of(None, &windows).as_deref(), Some("kitty"));
+        assert_eq!(app_of(Some(9), &windows).as_deref(), Some("kitty"));
+        assert_eq!(app_of(None, &[]), None);
+    }
+
+    #[test]
+    fn unnamed_card_skips_windows_without_an_app_id() {
+        let windows = [test_window(1, 10, ""), test_window(2, 10, "kitty")];
+        assert_eq!(app_of(Some(1), &windows).as_deref(), Some("kitty"));
+        assert_eq!(app_of(Some(1), &windows[..1]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn named_cards_and_show_apps_off_show_no_app() {
+        let workspaces = [
+            test_workspace(10, Some("dyn-a Title"), true),
+            test_workspace(20, Some("dyn-b"), false),
+            test_workspace(30, Some("dyn-c"), false),
+            test_workspace(40, Some("01"), false),
+        ];
+        let windows = [10, 20, 30, 40].map(|ws| test_window(ws, ws, "kitty"));
+        let mut config = default_test_config();
+        config.workspace_names.insert('b', "Named".to_string());
+        config.static_workspaces.insert('q', "01".to_string());
+        let shown = |config: &ResolvedConfig| -> String {
+            let infos = build_dyn_workspace_infos(&workspaces, &windows, config);
+            let with_app = infos.iter().filter(|info| info.app.is_some());
+            with_app.map(|info| info.char_id).collect()
+        };
+        assert_eq!(shown(&config), "cq");
+        config.workspace_names.insert('q', "Main".to_string());
+        assert_eq!(shown(&config), "c");
+        config.show_apps = false;
+        assert_eq!(shown(&config), "");
+    }
+
+    #[test]
+    fn static_row_shows_the_app_of_unnamed_workspaces() {
+        let workspaces = [
+            test_workspace(1, None, true),
+            test_workspace(2, Some("mail"), false),
+        ];
+        let windows = [test_window(1, 1, "kitty"), test_window(2, 2, "kitty")];
+        let infos = build_static_workspace_infos(&workspaces, &windows, &default_test_config());
+        assert_eq!(infos[0].app.as_deref(), Some("kitty"));
+        assert_eq!(infos[0].window_count, 1);
+        assert_eq!(infos[1].app, None);
+    }
+
+    #[test]
+    fn other_output_only_names_one_not_shown() {
+        let on = |output: Option<&str>| DynWorkspaceInfo {
+            output: output.map(String::from),
+            ..live_key('a')
+        };
+        assert_eq!(other_output(&on(Some("DP-2")), Some("DP-1")), Some("DP-2"));
+        assert_eq!(other_output(&on(Some("DP-1")), Some("DP-1")), None);
+        assert_eq!(other_output(&on(Some("DP-1")), None), None);
+        assert_eq!(other_output(&on(None), Some("DP-1")), None);
     }
 
     // --- static workspace mappings ---
@@ -1275,6 +1500,26 @@ pub(super) mod tests {
             GridModel::new(&workspaces, &[window.into()], Ok(Vec::new()), &config)
         };
         assert_eq!(titled("~"), titled("~/src"));
+    }
+
+    #[test]
+    fn grid_model_tracks_only_the_app_a_card_shows() {
+        let mut workspaces = [test_workspace(10, Some("dyn-a"), true)];
+        workspaces[0].active_window_id = Some(1);
+        let config = default_test_config();
+        let with = |workspaces: &[backend::Workspace], active: &str, other: &str| {
+            let windows = [test_window(2, 10, other), test_window(1, 10, active)];
+            GridModel::new(workspaces, &windows, Ok(Vec::new()), &config)
+        };
+        let before = with(&workspaces, "kitty", "slack");
+        assert_eq!(before, with(&workspaces, "kitty", "firefox"));
+        assert_ne!(before, with(&workspaces, "firefox", "slack"));
+        // A titled card names no app.
+        workspaces[0].name = Some("dyn-a Title".to_string());
+        assert_eq!(
+            with(&workspaces, "kitty", "slack"),
+            with(&workspaces, "firefox", "slack")
+        );
     }
 
     #[test]

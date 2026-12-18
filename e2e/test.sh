@@ -307,6 +307,25 @@ test_overlay_card_click_switches() {
     until_true has_ws dyn-c && "$h" closed
 }
 
+# card_pixels <x> <y>: a checksum of the 87x87 card centred there.
+card_pixels() { "$h" run grim -t ppm -g "$(($1 - 43)),$(($2 - 43)) 87x87" - | cksum; }
+# card_shots: the cards of a, s and d, one checksum per line.
+card_shots() {
+    "$h" overlay switch && card_pixels 243 398 && card_pixels 341 398 && card_pixels 439 398 || return 1
+    "$h" escape && "$h" closed
+}
+
+# Only an untitled workspace with a window gets its app's name.
+test_overlay_names_app_on_untitled_card() {
+    local with without
+    "$h" app switch a && spawn_window one && "$h" app switch s || return 1
+    "$h" app switch d --title Notes && spawn_window two && "$h" app switch f || return 1
+    until_true has_ws "dyn-d Notes" && with=$(card_shots) || return 1
+    general show_apps false && without=$(card_shots) || return 1
+    [[ $(wc -l <<<"$with") == 3 && $(sed -n 1p <<<"$with") != "$(sed -n 1p <<<"$without")" ]] &&
+        [[ $(sed 1d <<<"$with") == "$(sed 1d <<<"$without")" ]]
+}
+
 # The static row labels an unnamed workspace with its index, which niri does not resolve as a name.
 test_overlay_static_card_moves_to_unnamed() {
     local unnamed
@@ -1080,6 +1099,7 @@ tests=(
     overlay_bound_template_skips_picker
     overlay_bound_template_form
     overlay_move_without_window_stays_open
+    overlay_names_app_on_untitled_card
     overlay_static_card_moves_to_unnamed
     overlay_static_card_switches_to_unnamed
     overlay_missing_pin_errors

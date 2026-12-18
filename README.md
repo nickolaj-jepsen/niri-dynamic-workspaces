@@ -106,6 +106,8 @@ auto_delete_empty = true           # daemon: auto-delete empty unfocused workspa
 hover_preview = true               # preview workspaces by hovering over cards
 hide_empty_static = false          # hide empty workspaces from the row above the
                                    # keyboard (focused/urgent ones stay visible)
+show_apps = true                   # a workspace without a name shows its app and
+                                   # how many more windows it has ("firefox +2")
 inhibit_compositor_shortcuts = true # suppress niri keybinds while the overlay is
                                    # open, so a still-held Mod+<key> reaches the
                                    # overlay instead of firing compositor binds
@@ -428,7 +430,7 @@ For anything variables can't express, style the widgets directly.
 | `.backdrop` | full-screen background |
 | `.content` | centred container of the current view |
 | `.static-workspaces`, `.keyboard`, `.keyboard-row` | the row of static workspaces, the key grid and its rows |
-| `.workspace-card` | a key or a static workspace; contains `.card-title` and `.card-name` |
+| `.workspace-card` | a key or a static workspace; contains `.card-title`, then `.card-name` or, without a name, `.card-app` (see `show_apps`), and `.card-output` when the workspace is on another monitor |
 | `.mode-tabs`, `.mode-tab` | mode bar; tabs carry `.switch`, `.delete` or `.move-window`, plus `.active` |
 | `.hints`, `.hint`, `.error-message` | footer hints and the error line; the first hint carries `.confirm` while a delete waits for its second press |
 | `.config-message` | the line under the hints naming config and theme problems; also carries `.error-message` |
@@ -469,6 +471,12 @@ onto the focused one (the footer shows this hint only with more than one
 monitor), and in Move Window mode the window moves without focus following it.
 Delete mode has no variant. It is off by default because with Alt as niri's
 Mod, a Mod still held from opening the overlay would pick the variant too.
+
+A card shows the workspace's title or configured name. One without either shows
+the app of its active window, and its tooltip the full app id and the number of
+windows; `show_apps = false` leaves it bare. With several monitors, a workspace
+on another one than the overlay also shows that monitor's name, which leaves
+one line instead of two for the name above it.
 
 While open, the overlay tracks the compositor live: it follows the focused output across monitors and refreshes its cards when workspaces or windows change.
 
