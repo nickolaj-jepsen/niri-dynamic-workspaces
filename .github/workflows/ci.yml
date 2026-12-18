@@ -111,5 +111,9 @@ jobs:
       - name: build
         run: nix develop --command cargo build
 
+      # Without a GPU, wlroots allocates buffers through udmabuf, which the runner keeps to root.
+      - name: allow udmabuf
+        run: sudo chmod a+rw /dev/udmabuf
+
       - name: e2e
         run: nix develop .#umbriel --command ./e2e/test-umbriel.sh
