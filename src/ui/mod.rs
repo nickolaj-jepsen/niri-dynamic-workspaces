@@ -692,7 +692,12 @@ fn fetch_grid(
         None => backend::current().list_workspaces()?,
     };
     let windows = backend::current().list_windows()?;
-    Ok(GridModel::new(&workspaces, &windows, config))
+    let scratchpads = if config.scratchpads.is_empty() {
+        Ok(Vec::new())
+    } else {
+        backend::current().list_scratchpads()
+    };
+    Ok(GridModel::new(&workspaces, &windows, scratchpads, config))
 }
 
 /// Build (or rebuild) the overlay content for `mode` inside an existing window.
@@ -734,8 +739,14 @@ fn populate_overlay(
     apply_scaled_css(&metrics.scaled_css_variables());
 
     let (grid, fetch_error) = match grid.map_or_else(|| fetch_grid(config, None), Ok) {
-        Ok(grid) => (grid, None),
-        Err(e) => (GridModel::new(&[], &[], config), Some(e)),
+        Ok(grid) => {
+            let error = grid.scratchpad_error.clone();
+            (grid, error)
+        }
+        Err(e) => (
+            GridModel::new(&[], &[], Ok(Vec::new()), config),
+            Some(format!("{e:#}")),
+        ),
     };
 
     // An armed delete survives refreshes while its target still has windows.
@@ -793,7 +804,7 @@ fn populate_overlay(
     attach_key_handler(&ctx, &config.close_keybinds);
     attach_close_on_backdrop_click(window, &container);
     if let Some(e) = fetch_error {
-        show_error(&ctx, &format!("Failed: {e:#}"));
+        show_error(&ctx, &format!("Failed: {e}"));
     }
     *session.grid.borrow_mut() = Some(grid);
 }
@@ -852,10 +863,49 @@ fn finish(ctx: &ActionContext) {
     ctx.window.close();
 }
 
+fn act_on_scratchpad(name: &str, ctx: &ActionContext) {
+    let backend = backend::current();
+    let result = match ctx.mode {
+        Mode::Normal => match backend.check_scratchpad(name) {
+            Ok(()) => return close_and_toggle_scratchpad(name, ctx),
+            Err(e) => Err(e),
+        },
+        Mode::MoveWindow => window_to_move(ctx)
+            .and_then(|window| backend.move_window_to_scratchpad(name, Some(window))),
+        Mode::Delete => Err(anyhow::anyhow!(
+            "'{name}' is a scratchpad and cannot be deleted"
+        )),
+    };
+    match result {
+        Ok(()) => finish(ctx),
+        Err(e) => show_error(ctx, &format!("Failed: {e:#}")),
+    }
+}
+
+/// Toggle the scratchpad over the workspace the overlay was opened from.
+///
+/// The compositor must see the rest happen first. Switching workspaces hides
+/// a scratchpad, and so does the window that gets the keyboard back from the
+/// overlay, unless the scratchpad has a window to take it.
+fn close_and_toggle_scratchpad(name: &str, ctx: &ActionContext) {
+    let display = WidgetExt::display(&ctx.window);
+    end_preview(&ctx.session);
+    finish(ctx);
+    display.sync();
+    if let Err(e) = backend::current().toggle_scratchpad(name) {
+        eprintln!("warning: failed to toggle scratchpad '{name}': {e:#}");
+    }
+}
+
 /// Act on key `ch` in the context's mode; `variant` says whether Alt was held.
 fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
     let config = &ctx.session.config;
     let follow = variant == KeyVariant::Plain;
+
+    if let Some(pad) = config.scratchpads.get(&ch) {
+        act_on_scratchpad(pad, ctx);
+        return;
+    }
 
     // Statically mapped key: act on the pinned workspace directly.
     if let Some(target) = config.static_workspaces.get(&ch) {

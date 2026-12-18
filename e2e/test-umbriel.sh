@@ -59,6 +59,9 @@ xwayland = false
 show_cheatsheet = false
 [animation]
 enabled = false
+[[scratchpad]]
+name = "ndw-pad"
+spawn_when_empty = "foot --app-id ndw-pad sleep 120"
 [include.optional]
 files = ["baseline.toml", "$XDG_RUNTIME_DIR/niri-dynamic-workspaces/umbriel.toml"]
 CONFIG
@@ -75,6 +78,13 @@ cwd = "$run/project dir"
 
 [template.plain]
 programs = ["true"]
+CONFIG
+cat > "$run/pads.toml" <<'CONFIG'
+[workspace.t]
+scratchpad = "ndw-pad"
+
+[workspace.x]
+scratchpad = "missing"
 CONFIG
 mkdir -p "$run/project dir"
 
@@ -105,6 +115,9 @@ daemon_serving() {
     dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
         org.freedesktop.DBus.ListNames | grep -q '\.Umbriel'
 }
+pads() { "$app" -c "$run/pads.toml" "$@"; }
+pad_shown() { windows --argjson shown "$1" 'any(.[]; .app_id == "ndw-pad" and .scratchpad == "ndw-pad" and .visible == $shown)'; }
+pad_has_keyboard() { umbriel focused-window --json | jq -e '.app_id == "ndw-pad"'; }
 layer_focused() {
     umbriel layers --json | jq -e 'any(.[]; .namespace == "niri-dynamic-workspaces" and .focused)' >/dev/null
 }
@@ -162,9 +175,13 @@ run_scenarios() {
 # What only Umbriel does, as scenarios with a compositor of their own.
 umbriel_scenarios=(
     same_app_columns_keep_their_order
+    builtin_scratchpad_needs_no_config
     move_takes_the_window_under_the_overlay
+    move_leaves_the_window_behind_a_scratchpad
     move_to_a_key_lingering_elsewhere
     delete_elsewhere_pulls_nothing
+    empty_scratchpad_opens_over_a_window
+    scratchpad_key_undoes_the_preview
     daemon_starts_without_an_output
     hook_output_is_discarded
 )
@@ -178,6 +195,7 @@ next_output() {
     from=$(focused_output)
     umbriel msg output-focus-next && within 5 output_is_not "$from"
 }
+pad_holds() { windows --arg app "$1" 'any(.[]; .app_id == $app and .scratchpad != "")' >/dev/null; }
 # open_overlay <mode>: wtype keeps a keyboard on the seat while GTK binds it.
 open_overlay() {
     wtype -k F24 -s 20000 & keyboard=$!
@@ -199,6 +217,14 @@ CONFIG
     [[ $(windows -r 'sort_by(.column) | map(.title) | join(" ")') == "{a,b} second" ]]
 }
 
+# Umbriel has a scratchpad named `default` until its config names any.
+scenario_builtin_scratchpad_needs_no_config() {
+    sed '/^\[\[scratchpad\]\]/,/^spawn_when_empty/d' "$run/umbriel.toml" >"$run/no-pads.toml"
+    umbriel config-replace "$run/no-pads.toml" || return 1
+    configure <<<$'[workspace.t]\nscratchpad = "default"' && wm_app switch a && wm_window one || return 1
+    wm_app move-window t && within 5 pad_holds one && wm_app switch t
+}
+
 scenario_move_takes_the_window_under_the_overlay() {
     configure </dev/null && wm_app switch a && wm_window elsewhere && next_output || return 1
     wm_app switch b && wm_window here || return 1
@@ -206,6 +232,14 @@ scenario_move_takes_the_window_under_the_overlay() {
     umbriel msg window-focus "$(window_id elsewhere)" || return 1
     open_overlay move-window && press c || return 1
     within 5 apps_are c here && apps_are a elsewhere
+}
+
+scenario_move_leaves_the_window_behind_a_scratchpad() {
+    configure <<<$'[workspace.t]\nscratchpad = "ndw-pad"' && wm_app switch a && wm_window behind || return 1
+    wm_app switch t && within 5 pad_has_keyboard || return 1
+    ! wm_app move-window t && apps_are a behind || return 1
+    # Onto a workspace it moves like any other window.
+    wm_app move-window b && within 5 apps_are b ndw-pad && apps_are a behind
 }
 
 scenario_move_to_a_key_lingering_elsewhere() {
@@ -222,6 +256,34 @@ scenario_delete_elsewhere_pulls_nothing() {
     configure </dev/null && wm_app switch c && wm_window kept && wm_app switch b || return 1
     home=$(output_of c) && next_output && wm_app delete b || return 1
     gone b && [[ $(output_of c) == "$home" ]] && output_is_not "$home"
+}
+
+scenario_empty_scratchpad_opens_over_a_window() {
+    configure <<'CONFIG' && wm_app switch a && wm_window one || return 1
+[workspace.t]
+scratchpad = "ndw-pad"
+[workspace.x]
+scratchpad = "missing"
+CONFIG
+    # An unknown one leaves the overlay open, still taking keys.
+    open_overlay switch && wtype -s 100 x -s 500 && layer_focused || return 1
+    press t && within 5 pad_shown true && within 5 pad_has_keyboard
+}
+
+scenario_scratchpad_key_undoes_the_preview() {
+    local x y
+    configure <<<$'[workspace.t]\nscratchpad = "ndw-pad"' && wm_app switch a && wm_window one || return 1
+    wm_app switch b && wm_window two && wm_app switch t && within 5 pad_shown true || return 1
+    wm_app switch t && within 5 pad_shown false && open_overlay switch || return 1
+    # Sweep the cards until one previews the other workspace.
+    for ((y = 200; y < 600; y += 40)); do
+        for ((x = 100; x < 1200; x += 40)); do
+            wlrctl pointer move -5000 -5000 && wlrctl pointer move "$x" "$y" || return 1
+            ! focused_key_is a || break 2
+        done
+    done
+    focused_key_is a && press t || return 1
+    within 5 pad_shown true && focused_key_is b && within 5 pad_has_keyboard
 }
 
 scenario_daemon_starts_without_an_output() {
@@ -309,6 +371,30 @@ until_true process_exited "$overlay"
 wait "$overlay"
 workspaces 'any(.[]; .name == "dyn-c" and .focused)'
 
+# A scratchpad key toggles Umbriel's own scratchpad over the workspace: from the
+# overlay, where it ends up with the keyboard, and directly.
+pads switch > "$run/overlay.log" 2>&1 & overlay=$!
+until_true layer_focused
+wtype -s 100 t -s 100
+until_true process_exited "$overlay"
+wait "$overlay"
+until_true pad_shown true
+until_true pad_has_keyboard
+pads switch t
+until_true pad_shown false
+pads switch > "$run/overlay.log" 2>&1 & overlay=$!
+until_true layer_focused
+wtype -s 100 t -s 100
+until_true process_exited "$overlay"
+wait "$overlay"
+until_true pad_shown true
+until_true pad_has_keyboard
+pads switch t
+until_true pad_shown false
+workspaces 'any(.[]; .name == "dyn-c" and .focused)'
+if pads switch x 2> "$run/pads.err"; then echo "An unknown scratchpad must fail" >&2; exit 1; fi
+grep -q 'known: ndw-pad' "$run/pads.err"
+if pads delete t 2>/dev/null; then echo "A scratchpad must not be deletable" >&2; exit 1; fi
 ndw delete c
 ndw delete e
 

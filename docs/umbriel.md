@@ -47,6 +47,19 @@ For example, in Umbriel's `[keybinds]`:
 "Mod+Ctrl+D" = "spawn niri-dynamic-workspaces move-window"
 ```
 
+## Scratchpads
+
+`[workspace.KEY]` with `scratchpad = "NAME"` gives a scratchpad a key in the
+overlay. Umbriel still owns it: define it, and the window rules that fill it,
+in your Umbriel config.
+
+```toml
+[[scratchpad]]
+name = "git"
+spawn_when_empty = "smerge"
+hide_when_empty = true
+```
+
 ## Working directories
 
 Templates work here too, `cwd` included: the path is kept in this app's include

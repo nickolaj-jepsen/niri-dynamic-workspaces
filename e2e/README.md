@@ -40,9 +40,9 @@ that `flake.lock` pins; the first run builds it. With another `umbriel` on your
 The script starts a separate headless Umbriel with its own runtime directory
 and D-Bus session. It checks the include's lifecycle across a compositor
 restart, template launch, move, rename, `--here`, an output that disappears,
-and keyboard input in the layer-shell overlay. Then it runs its own scenarios,
-each with a compositor of its own, and the shared ones. Name scenarios as
-arguments to run only those.
+scratchpads, and keyboard input in the layer-shell overlay. Then it runs its
+own scenarios, each with a compositor of its own, and the shared ones. Name
+scenarios as arguments to run only those.
 
 ## Verbs
 

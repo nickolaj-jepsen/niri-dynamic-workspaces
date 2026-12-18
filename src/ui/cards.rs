@@ -40,7 +40,8 @@ pub(super) struct DynWorkspaceInfo {
     pub(super) is_active: bool,
     pub(super) is_uncreated: bool,
     pub(super) is_urgent: bool,
-    /// Key is pinned to an existing (non-dynamic) workspace via config.
+    /// Key is pinned to an existing (non-dynamic) workspace, or to a
+    /// scratchpad, via config.
     pub(super) is_static: bool,
     /// Live workspace exists but holds no windows.
     pub(super) is_empty: bool,
@@ -191,6 +192,28 @@ fn build_dyn_workspace_infos(
     infos
 }
 
+/// The keys pinned to a scratchpad; one the compositor lacks renders as
+/// uncreated (disabled), and a visible one as active.
+fn build_scratchpad_infos(
+    scratchpads: &[backend::Scratchpad],
+    config: &ResolvedConfig,
+) -> Vec<DynWorkspaceInfo> {
+    let info = |(&ch, name): (&char, &String)| {
+        let live = scratchpads.iter().find(|pad| pad.name == *name);
+        DynWorkspaceInfo {
+            is_active: live.is_some_and(|pad| pad.is_visible),
+            is_uncreated: live.is_none(),
+            is_urgent: live.is_some_and(|pad| pad.is_urgent),
+            is_static: true,
+            is_empty: live.is_some_and(|pad| pad.window_count == 0),
+            window_count: live.map_or(0, |pad| pad.window_count),
+            name: Some(config.workspace_names.get(&ch).unwrap_or(name).clone()),
+            ..DynWorkspaceInfo::uncreated(ch)
+        }
+    };
+    config.scratchpads.iter().map(info).collect()
+}
+
 fn build_static_workspace_infos(
     workspaces: &[backend::Workspace],
     windows: &[backend::Window],
@@ -249,14 +272,16 @@ fn build_static_workspace_infos(
 fn build_full_keyboard_info(
     workspaces: &[backend::Workspace],
     windows: &[backend::Window],
+    scratchpads: &[backend::Scratchpad],
     config: &ResolvedConfig,
 ) -> HashMap<char, DynWorkspaceInfo> {
-    let live_infos = build_dyn_workspace_infos(workspaces, windows, config);
-    let mut map: HashMap<char, DynWorkspaceInfo> = HashMap::new();
-
-    for info in live_infos {
-        map.insert(info.char_id, info);
-    }
+    // A key's scratchpad comes last, so it wins over a live dynamic workspace.
+    let mut map: HashMap<char, DynWorkspaceInfo> =
+        build_dyn_workspace_infos(workspaces, windows, config)
+            .into_iter()
+            .chain(build_scratchpad_infos(scratchpads, config))
+            .map(|info| (info.char_id, info))
+            .collect();
 
     for row in config.layout.rows {
         for &ch in *row {
@@ -278,22 +303,35 @@ pub(super) struct GridModel {
     pub(super) focused_output: Option<String>,
     /// Whether the workspaces span more than one output.
     pub(super) multi_output: bool,
+    /// Why the scratchpads could not be listed, which disables their keys only.
+    pub(super) scratchpad_error: Option<String>,
 }
 
 impl GridModel {
     pub(super) fn new(
         workspaces: &[backend::Workspace],
         windows: &[backend::Window],
+        scratchpads: anyhow::Result<Vec<backend::Scratchpad>>,
         config: &ResolvedConfig,
     ) -> Self {
         let mut outputs = workspaces.iter().map(|ws| &ws.output);
+        let (scratchpads, scratchpad_error) = match scratchpads {
+            Ok(scratchpads) => (scratchpads, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
         Self {
-            keyboard: Rc::new(build_full_keyboard_info(workspaces, windows, config)),
+            keyboard: Rc::new(build_full_keyboard_info(
+                workspaces,
+                windows,
+                &scratchpads,
+                config,
+            )),
             static_row: build_static_workspace_infos(workspaces, windows, config),
             focused_output: focused_output_from(workspaces),
             multi_output: outputs
                 .next()
                 .is_some_and(|first| outputs.any(|o| o != first)),
+            scratchpad_error,
         }
     }
 }
@@ -686,6 +724,7 @@ pub(super) mod tests {
             workspace_names: HashMap::new(),
             workspace_templates: HashMap::new(),
             static_workspaces: HashMap::new(),
+            scratchpads: HashMap::new(),
             auto_delete_empty: true,
             hover_preview: true,
             hide_empty_static: false,
@@ -1008,6 +1047,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn scratchpad_keys_mirror_their_scratchpad() {
+        let mut config = default_test_config();
+        for (ch, name) in [('t', "git"), ('e', "notes"), ('x', "missing")] {
+            config.scratchpads.insert(ch, name.to_string());
+        }
+        config.workspace_names.insert('e', "Scratch".to_string());
+        let pad = |name: &str, window_count, is_visible| backend::Scratchpad {
+            name: name.to_string(),
+            window_count,
+            is_visible,
+            is_urgent: false,
+        };
+        let pads = [pad("git", 2, true), pad("notes", 0, false)];
+        let live = [test_workspace(1, Some("dyn-t"), true)];
+
+        let map = build_full_keyboard_info(&live, &[], &pads, &config);
+        let git = &map[&'t'];
+        assert!(git.is_static && git.is_active && !git.is_empty && !git.is_uncreated);
+        assert_eq!(git.name.as_deref(), Some("git"));
+        // Nothing to focus or preview: it is no workspace.
+        assert_eq!(git.ws_id, None);
+        assert!(!key_disabled(git, Mode::Normal));
+        assert!(!key_disabled(git, Mode::MoveWindow));
+        assert!(key_disabled(git, Mode::Delete));
+
+        let notes = &map[&'e'];
+        assert!(notes.is_empty && !notes.is_active);
+        assert_eq!(notes.name.as_deref(), Some("Scratch"));
+        assert!(key_disabled(&map[&'x'], Mode::Normal));
+    }
+
+    #[test]
     fn static_infos_excludes_pinned_workspaces() {
         let workspaces = vec![
             test_workspace(1, Some("01"), true),
@@ -1221,7 +1292,7 @@ pub(super) mod tests {
         let titled = |title: &str| {
             let mut window = crate::test_helpers::test_window(1, 10, "kitty");
             window.title = Some(title.to_string());
-            GridModel::new(&workspaces, &[window.into()], &config)
+            GridModel::new(&workspaces, &[window.into()], Ok(Vec::new()), &config)
         };
         assert_eq!(titled("~"), titled("~/src"));
     }
@@ -1233,8 +1304,26 @@ pub(super) mod tests {
             test_workspace(20, Some("dyn-b"), false),
         ];
         let config = default_test_config();
-        let on = |ws_id| GridModel::new(&workspaces, &[test_window(1, ws_id, "kitty")], &config);
+        let on = |ws_id| {
+            GridModel::new(
+                &workspaces,
+                &[test_window(1, ws_id, "kitty")],
+                Ok(Vec::new()),
+                &config,
+            )
+        };
         assert_ne!(on(10), on(20));
+    }
+
+    #[test]
+    fn grid_model_keeps_the_workspaces_without_scratchpads() {
+        let workspaces = vec![test_workspace(10, Some("dyn-a"), true)];
+        let mut config = default_test_config();
+        config.scratchpads.insert('t', "git".to_string());
+        let grid = GridModel::new(&workspaces, &[], Err(anyhow::anyhow!("no reply")), &config);
+        assert!(!grid.keyboard[&'a'].is_uncreated);
+        assert!(key_disabled(&grid.keyboard[&'t'], Mode::Normal));
+        assert_eq!(grid.scratchpad_error.as_deref(), Some("no reply"));
     }
 
     #[test]
@@ -1242,11 +1331,11 @@ pub(super) mod tests {
         let config = default_test_config();
         let mut other = test_workspace(20, Some("dyn-b"), false);
         let workspaces = vec![test_workspace(10, Some("dyn-a"), true), other.clone()];
-        assert!(!GridModel::new(&workspaces, &[], &config).multi_output);
+        assert!(!GridModel::new(&workspaces, &[], Ok(Vec::new()), &config).multi_output);
         other.output = Some("HDMI-A-1".to_string());
         let workspaces = vec![test_workspace(10, Some("dyn-a"), true), other];
-        assert!(GridModel::new(&workspaces, &[], &config).multi_output);
-        assert!(!GridModel::new(&[], &[], &config).multi_output);
+        assert!(GridModel::new(&workspaces, &[], Ok(Vec::new()), &config).multi_output);
+        assert!(!GridModel::new(&[], &[], Ok(Vec::new()), &config).multi_output);
     }
 
     // --- key_disabled ---
