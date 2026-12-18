@@ -36,6 +36,10 @@ fn session() -> String {
 
 /// The directory holding one entry file per workspace key.
 fn dir() -> Option<PathBuf> {
+    // Unit tests must not read or delete the entries of a live session.
+    if cfg!(test) {
+        return None;
+    }
     dirs::state_dir().map(|dir| dir.join("niri-dynamic-workspaces").join("cwd"))
 }
 
