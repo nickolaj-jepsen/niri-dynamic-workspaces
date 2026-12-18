@@ -4,6 +4,7 @@ A keyboard-driven workspace switcher for the [niri](https://github.com/YaLTeR/ni
 Wayland compositor. A keybind shows your workspaces on a keyboard-shaped grid;
 press a letter or digit to switch to that workspace, or to create it and launch
 its programs. The same overlay deletes workspaces and moves the focused window.
+[Experimental Umbriel support](docs/umbriel.md) uses the same overlay and config.
 
 ![The overlay, in the fireproof theme, over an editor and two terminals](docs/readme.png)
 
@@ -571,8 +572,8 @@ Config changes are picked up automatically: the daemon reloads the config file w
 The Home Manager module enables daemon mode by default, as a user service that
 starts with `graphical-session.target`. The service is skipped unless niri has
 exported `NIRI_SOCKET` to the systemd user environment, as `niri --session`
-does under niri-session or uwsm, so other desktop sessions don't start it. To
-disable it:
+does under niri-session or uwsm, or Umbriel its `UMBRIEL_SOCKET`, so other
+desktop sessions don't start it. To disable it:
 
 ```nix
 programs.niri-dynamic-workspaces.daemon = false;

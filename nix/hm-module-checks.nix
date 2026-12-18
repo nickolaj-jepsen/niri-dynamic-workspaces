@@ -48,7 +48,7 @@
           [ true ];
         assert expect "daemon unit condition"
           standalone.config.systemd.user.services.niri-dynamic-workspaces.Unit.ConditionEnvironment
-          "NIRI_SOCKET";
+          [ "|NIRI_SOCKET" "|UMBRIEL_SOCKET" ];
         assert expect "daemon unit WantedBy"
           standalone.config.systemd.user.services.niri-dynamic-workspaces.Install.WantedBy
           [ "graphical-session.target" ];

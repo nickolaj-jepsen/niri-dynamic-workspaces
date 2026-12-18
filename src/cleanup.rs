@@ -40,7 +40,14 @@ pub trait Source {
     fn subscribe(&mut self, timeout: Duration) -> anyhow::Result<Stream>;
 
     /// Whether the event on `line` can leave a workspace empty and unfocused.
-    fn may_empty_a_workspace(&self, line: &[u8]) -> bool;
+    fn may_empty_a_workspace(&self, _line: &[u8]) -> bool {
+        true
+    }
+
+    /// Called before every pass, also while auto-delete is off.
+    fn before_pass(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// The dynamic workspaces that are empty, unfocused and not shown on any
     /// output.
@@ -94,10 +101,10 @@ fn follow_events(
             continue;
         }
         debouncer.clear();
-        let result = match config() {
+        let result = source.before_pass().and_then(|()| match config() {
             Some(config) => pass(source, spares, failures, &config, CONFIRM_DELAY),
             None => Ok(()),
-        };
+        });
         // Passes follow every event, so a standing problem is said once.
         let problem = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
         if problem != reported && !problem.is_empty() {
@@ -353,10 +360,6 @@ mod tests {
 
     impl Source for Fake<'_> {
         fn subscribe(&mut self, _timeout: Duration) -> anyhow::Result<Stream> {
-            unreachable!("passes read no events")
-        }
-
-        fn may_empty_a_workspace(&self, _line: &[u8]) -> bool {
             unreachable!("passes read no events")
         }
 

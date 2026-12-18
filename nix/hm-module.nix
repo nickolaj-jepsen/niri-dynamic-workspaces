@@ -131,8 +131,9 @@
               Description = "Niri dynamic workspaces daemon";
               PartOf = [ "graphical-session.target" ];
               After = [ "graphical-session.target" ];
-              # Set by `niri --session`; keeps the daemon out of other sessions.
-              ConditionEnvironment = "NIRI_SOCKET";
+              # Set by `niri --session` and by Umbriel; keeps the daemon out
+              # of other sessions. With `|`, either one is enough.
+              ConditionEnvironment = [ "|NIRI_SOCKET" "|UMBRIEL_SOCKET" ];
             };
             Service = {
               ExecStart = "${cfg.package}/bin/niri-dynamic-workspaces daemon";

@@ -63,8 +63,10 @@ pub fn match_apps<'a, Id>(
 }
 
 /// Runs its arguments in order, each in its own `sh -c`, so a hook that
-/// exits or fails to parse cannot stop the ones after it.
-const HOOK_RUNNER: &str = r#"for hook in "$@"; do sh -c "$hook"; done"#;
+/// exits or fails to parse cannot stop the ones after it. Redirects because
+/// Umbriel hands what it launches its own output.
+const HOOK_RUNNER: &str =
+    r#"exec </dev/null >/dev/null 2>&1; for hook in "$@"; do sh -c "$hook"; done"#;
 
 /// The argument vector that runs `commands` through [`HOOK_RUNNER`] with
 /// `env` set, or `None` when there are no commands.

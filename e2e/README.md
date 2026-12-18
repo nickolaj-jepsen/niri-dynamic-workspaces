@@ -24,11 +24,25 @@ the `debug: overlay window freed` lines only debug builds log.
 
 `scenarios.sh` holds what every compositor must do: create, switch, delete,
 rename, move a window, order the programs' columns, record a directory and
-clean up empty workspaces. `test.sh` sources it and runs each scenario in a
-fresh session. A scenario reaches the compositor only through the `wm_*`
-functions listed at the top of the file, so a new backend's suite defines those
-and gets the scenarios with them. Put a test there unless
+clean up empty workspaces. `test.sh` and `test-umbriel.sh` both source it and
+run each scenario in a fresh session. A scenario reaches the compositor only
+through the `wm_*` functions listed at the top of the file, so a new backend's
+suite defines those and gets the scenarios with them. Put a test there unless
 it depends on how one compositor works or needs the overlay's clicks and keys.
+
+## Umbriel suite
+
+`just e2e-umbriel` runs `./e2e/test-umbriel.sh` against a debug build, in the
+`umbriel` dev shell (`nix develop .#umbriel`), which adds the Umbriel revision
+that `flake.lock` pins; the first run builds it. With another `umbriel` on your
+`PATH`, the default shell runs the script against that one.
+
+The script starts a separate headless Umbriel with its own runtime directory
+and D-Bus session. It checks the include's lifecycle across a compositor
+restart, template launch, move, rename, `--here`, an output that disappears,
+and keyboard input in the layer-shell overlay. Then it runs its own scenarios,
+each with a compositor of its own, and the shared ones. Name scenarios as
+arguments to run only those.
 
 ## Verbs
 

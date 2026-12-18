@@ -49,6 +49,11 @@ flake-check:
 e2e *tests: build
     {{ dev }} ./e2e/test.sh "$@"
 
+# Run the Umbriel smoke test in a headless Umbriel, the revision flake.lock pins
+[group('e2e')]
+e2e-umbriel: build
+    nix develop .#umbriel --command ./e2e/test-umbriel.sh
+
 # Drive the nested niri by hand, e.g. `just harness start` (see e2e/README.md)
 [group('e2e')]
 harness *args:

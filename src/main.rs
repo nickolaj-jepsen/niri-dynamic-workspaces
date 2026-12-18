@@ -9,6 +9,7 @@ mod state;
 #[cfg(test)]
 mod test_helpers;
 mod ui;
+mod umbriel;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ fn application_id() -> String {
     }
 }
 
-/// A dynamic workspace switcher for the niri Wayland compositor.
+/// A dynamic workspace switcher for Niri and experimental Umbriel.
 ///
 /// Opens a fullscreen overlay showing workspace cards.
 /// Press a key to interact with workspaces, Escape to close.
@@ -50,6 +51,10 @@ struct Cli {
     /// Path to config file [default: ~/.config/niri-dynamic-workspaces/config.toml]
     #[arg(short, long, value_name = "FILE", global = true)]
     config: Option<PathBuf>,
+
+    /// Select the Wayland compositor backend
+    #[arg(long, value_enum, default_value = "auto", global = true)]
+    compositor: backend::Choice,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -250,7 +255,7 @@ fn run_rename(
         if let Some(pinned) = cfg.static_workspaces.get(&ch) {
             report(&format!(
                 "error: key '{ch}' is pinned to static workspace '{pinned}'; \
-                 rename it in your niri config"
+                 rename it in your compositor config"
             ));
             return 1;
         }
@@ -429,30 +434,33 @@ fn main() -> glib::ExitCode {
     // Pre-parse so --help / --version and bad arguments are handled in the
     // caller before GTK starts (important when a daemon is already running).
     let cli = Cli::try_parse().unwrap_or_else(|e| e.exit());
-    // Subcommands that never start GTK, so they need no display or D-Bus.
-    match cli.command {
-        Some(Command::Cwd { key }) => {
-            return run_cwd(cli.config.as_deref(), key).into();
-        }
-        Some(Command::Check) => {
-            return check_config(
-                cli.config.as_deref(),
-                |msg| eprintln!("{msg}"),
-                |msg| println!("{msg}"),
-            )
-            .into();
-        }
-        Some(Command::Rename { target, ref title }) => {
-            return run_rename(cli.config.as_deref(), target, title.as_deref(), |msg| {
-                eprintln!("{msg}");
-            })
-            .into();
-        }
-        _ => {}
+    // Config validation does not need a running compositor, GTK, or D-Bus.
+    if matches!(cli.command, Some(Command::Check)) {
+        return check_config(
+            cli.config.as_deref(),
+            |msg| eprintln!("{msg}"),
+            |msg| println!("{msg}"),
+        )
+        .into();
+    }
+    let mut app_id = application_id();
+    if let Err(e) = backend::select(cli.compositor, &mut app_id) {
+        eprintln!("error: {e:#}");
+        return glib::ExitCode::FAILURE;
+    }
+    // Rename and cwd use IPC only and do not initialize GTK.
+    if let Some(Command::Rename { target, ref title }) = cli.command {
+        return run_rename(cli.config.as_deref(), target, title.as_deref(), |msg| {
+            eprintln!("{msg}");
+        })
+        .into();
+    }
+    if let Some(Command::Cwd { key }) = cli.command {
+        return run_cwd(cli.config.as_deref(), key).into();
     }
 
     let app = gtk4::Application::builder()
-        .application_id(application_id())
+        .application_id(app_id)
         .flags(ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
 

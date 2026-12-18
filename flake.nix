@@ -6,6 +6,9 @@
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
     niri-flake.url = "github:sodiboo/niri-flake";
     niri-flake.inputs.nixpkgs.follows = "nixpkgs";
+    umbriel.url = "github:noctalia-dev/umbriel/v1.1.0";
+    umbriel.inputs.nixpkgs.follows = "nixpkgs";
+    umbriel.inputs.xdg-desktop-portal-umbriel.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs = inputs:

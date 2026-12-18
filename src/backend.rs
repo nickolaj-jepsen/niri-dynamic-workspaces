@@ -1,16 +1,20 @@
 //! The compositor seam: what the overlay and CLI need from a compositor, as
-//! the [`Backend`] trait, plus the models its implementations share.
-//! [`current`] hands out the implementation.
-
+//! the [`Backend`] trait, plus the models both implementations share.
+//!
+//! [`select`] picks the implementation once per process and [`current`]
+//! hands it out; Niri is the default.
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::{atomic::AtomicBool, OnceLock};
 
 use anyhow::{bail, Context};
 
 use crate::cleanup::{self, CleanupConfig, Spares};
 use crate::config;
 use crate::state;
-use crate::{niri, programs};
+use crate::{niri, programs, umbriel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceSelector {
@@ -26,6 +30,14 @@ pub enum OverlayEvent {
     FocusChanged,
     /// Workspaces or windows changed; overlay cards may be stale.
     Structural,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Choice {
+    #[default]
+    Auto,
+    Niri,
+    Umbriel,
 }
 
 #[derive(Clone, Debug)]
@@ -167,9 +179,41 @@ pub trait Backend: Sync {
     fn run_cleanup(&self, config: &mut dyn FnMut() -> Option<CleanupConfig>);
 }
 
-/// The compositor in use.
+static UMBRIEL: OnceLock<umbriel::Client> = OnceLock::new();
+
+/// Resolve against the invoking environment, before GTK can forward commands.
+/// Only Umbriel needs a per-socket application ID; keep Niri's existing ID.
+pub fn select(choice: Choice, app_id: &mut String) -> anyhow::Result<()> {
+    if choice == Choice::Niri {
+        return Ok(());
+    }
+    let client = umbriel::Client::from_env();
+    if choice == Choice::Auto {
+        let umbriel = client.as_ref().is_some_and(umbriel::Client::is_running);
+        if !umbriel {
+            return Ok(()); // Keep Niri's diagnostics when its socket is missing.
+        }
+        if niri::list_workspaces().is_ok() {
+            bail!("both Niri and Umbriel IPC are reachable; select --compositor explicitly");
+        }
+    }
+    let client = client.context("set UMBRIEL_SOCKET or run inside an Umbriel session")?;
+    let mut hash = DefaultHasher::new();
+    client.socket().hash(&mut hash);
+    let _ = write!(app_id, ".Umbriel{:x}", hash.finish());
+    if let Err(e) = client.start_session() {
+        eprintln!("warning: {e:#}");
+    }
+    assert!(UMBRIEL.set(client).is_ok(), "compositor already selected");
+    Ok(())
+}
+
+/// The selected compositor; Niri until [`select`] chooses another.
 pub fn current() -> &'static dyn Backend {
-    &Niri
+    match UMBRIEL.get() {
+        Some(client) => client,
+        None => &Niri,
+    }
 }
 
 /// The local working directory recorded for a dynamic workspace: the one with
