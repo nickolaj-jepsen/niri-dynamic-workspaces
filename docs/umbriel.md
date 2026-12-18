@@ -43,8 +43,8 @@ For example, in Umbriel's `[keybinds]`:
 ```toml
 [keybinds]
 "Mod+D" = "spawn niri-dynamic-workspaces"
-"Mod+Shift+D" = "spawn niri-dynamic-workspaces delete"
-"Mod+Ctrl+D" = "spawn niri-dynamic-workspaces move-window"
+"Mod+Ctrl+D" = "spawn niri-dynamic-workspaces delete"
+"Mod+Shift+D" = "spawn niri-dynamic-workspaces move-window"
 ```
 
 ## Scratchpads

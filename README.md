@@ -70,7 +70,7 @@ binds never reach niri; add the ones from [Keybinds](#keybinds) yourself.
 Requires GTK 4.16 and GLib 2.80 or newer (the stylesheet uses CSS custom properties and `color-mix()`), gtk4-layer-shell, and pkg-config development headers.
 
 ```bash
-cargo install --git https://github.com/nickolaj-jepsen/niri-dynamic-workspaces
+cargo install --locked niri-dynamic-workspaces
 ```
 
 ### Keybinds
@@ -583,6 +583,8 @@ The daemon keeps GTK initialized and subsequent `switch`/`delete`/`move-window` 
 With `auto_delete_empty`, the daemon also removes dynamic workspaces that are empty and unfocused, running the `on_delete` hooks for each. A workspace created with programs is left alone for its first 20 seconds, so switching away while they start does not remove it. The workspace the overlay was opened from is left alone until the overlay closes, so a hover preview can still return to it.
 
 Config changes are picked up automatically: the daemon reloads the config file whenever its contents change, including on a Home Manager switch, so no restart is needed. If an edit breaks the file, auto-delete keeps following the last config that loaded, while the overlay opens with the defaults and names the problem.
+
+After upgrading, restart the daemon: until then the old version keeps drawing the overlay and rejects options it does not know. The Home Manager module does this for you.
 
 The Home Manager module enables daemon mode by default, as a user service that
 starts with `graphical-session.target`. The service is skipped unless niri has
