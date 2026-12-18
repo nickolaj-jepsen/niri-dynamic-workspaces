@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 
-use crate::niri::OverlayEvent;
+use crate::backend::OverlayEvent;
 
 /// How long an open overlay's stream waits for an event, and so how soon it
 /// notices that the overlay closed.

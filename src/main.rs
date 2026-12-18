@@ -1,4 +1,5 @@
 mod actions;
+mod backend;
 mod cleanup;
 mod config;
 mod events;
@@ -96,7 +97,7 @@ enum Command {
     Rename {
         /// Workspace key (a-z, 0-9), or `focused` for the focused workspace
         #[arg(value_name = "KEY|focused", value_parser = parse_selector)]
-        target: niri::WorkspaceSelector,
+        target: backend::WorkspaceSelector,
         /// New title; omit it or pass "" to clear the title
         title: Option<String>,
     },
@@ -168,12 +169,12 @@ fn parse_key_arg(s: &str) -> Result<char, String> {
 }
 
 /// Parse a workspace key, or `focused`.
-fn parse_selector(s: &str) -> Result<niri::WorkspaceSelector, String> {
+fn parse_selector(s: &str) -> Result<backend::WorkspaceSelector, String> {
     if s == "focused" {
-        return Ok(niri::WorkspaceSelector::Focused);
+        return Ok(backend::WorkspaceSelector::Focused);
     }
     parse_key_arg(s)
-        .map(niri::WorkspaceSelector::Key)
+        .map(backend::WorkspaceSelector::Key)
         .map_err(|_| "must be `focused` or a single key, a-z or 0-9".to_string())
 }
 
@@ -237,7 +238,7 @@ fn check_config(path: Option<&Path>, report: impl Fn(&str), out: impl Fn(&str)) 
 /// Only IPC, so it runs before GTK starts and needs no D-Bus.
 fn run_rename(
     path: Option<&Path>,
-    target: niri::WorkspaceSelector,
+    target: backend::WorkspaceSelector,
     title: Option<&str>,
     report: impl Fn(&str),
 ) -> i32 {
@@ -245,7 +246,7 @@ fn run_rename(
     for d in &cfg.diagnostics {
         report(&d.to_string());
     }
-    if let niri::WorkspaceSelector::Key(ch) = target {
+    if let backend::WorkspaceSelector::Key(ch) = target {
         if let Some(pinned) = cfg.static_workspaces.get(&ch) {
             report(&format!(
                 "error: key '{ch}' is pinned to static workspace '{pinned}'; \
@@ -254,7 +255,7 @@ fn run_rename(
             return 1;
         }
     }
-    match niri::retitle_workspace(&cfg.workspace_prefix, target, title) {
+    match backend::current().retitle_workspace(&cfg.workspace_prefix, target, title) {
         Ok(ch) => {
             let titled = title.is_some_and(|t| !t.trim().is_empty());
             if let Some(name) = cfg.workspace_names.get(&ch).filter(|_| titled) {
@@ -279,7 +280,7 @@ fn run_rename(
 fn run_cwd(path: Option<&Path>, key: Option<char>) -> i32 {
     let cfg = config::load_config(path);
     // An error, not a `None`, so the caller's fallback runs for both.
-    let result = actions::workspace_cwd(&cfg.workspace_prefix, key).and_then(|cwd| {
+    let result = backend::workspace_cwd(&cfg.workspace_prefix, key).and_then(|cwd| {
         cwd.ok_or_else(|| anyhow::anyhow!("no local working directory for this workspace"))
     });
     match result {
@@ -323,11 +324,20 @@ fn handle_direct_action(
         }
         // Resolved first: niri ignores an action on a missing workspace.
         return match mode {
-            ui::Mode::Normal => {
-                niri::workspace_id_by_name(target).and_then(niri::focus_workspace_by_id)
+            ui::Mode::Normal => backend::current()
+                .workspace_id_by_name(target)
+                .and_then(|id| backend::current().focus_workspace_by_id(id)),
+            ui::Mode::MoveWindow => {
+                backend::current()
+                    .workspace_id_by_name(target)
+                    .and_then(|id| {
+                        backend::current().move_window_to_workspace_by_id(
+                            id,
+                            None,
+                            !options.no_follow,
+                        )
+                    })
             }
-            ui::Mode::MoveWindow => niri::workspace_id_by_name(target)
-                .and_then(|id| niri::move_window_to_workspace_by_id(id, None, !options.no_follow)),
             ui::Mode::Delete => anyhow::bail!(
                 "key '{ch}' is pinned to static workspace '{target}', which cannot be deleted"
             ),
@@ -338,12 +348,14 @@ fn handle_direct_action(
     match mode {
         ui::Mode::Normal => {
             if options.here {
-                niri::move_workspace_to_focused_output(&cfg.workspace_prefix, ch)?;
+                backend::current().move_workspace_to_focused_output(&cfg.workspace_prefix, ch)?;
             }
             // An existing workspace needs no template variables; checked only
             // then, so a plain switch keeps its IPC sequence.
             let from_template = create.is_set() || cfg.template_for(ch).is_some();
-            if from_template && niri::dynamic_workspace_exists(&cfg.workspace_prefix, ch)? {
+            if from_template
+                && backend::current().dynamic_workspace_exists(&cfg.workspace_prefix, ch)?
+            {
                 if create.is_set() {
                     report(
                         cmdline,
@@ -490,10 +502,10 @@ fn main() -> glib::ExitCode {
                 // Always spawn: the source re-reads the config on change, so
                 // auto_delete_empty and on_delete change without a daemon
                 // restart.
-                let cleanup_source = config::cleanup_source(cli.config.as_deref());
+                let mut cleanup_source = config::cleanup_source(cli.config.as_deref());
                 std::thread::Builder::new()
                     .name("cleanup".into())
-                    .spawn(move || niri::run_event_cleanup(cleanup_source))
+                    .spawn(move || backend::current().run_cleanup(&mut cleanup_source))
                     .ok();
                 *hold_guard.borrow_mut() = Some(app.hold());
                 return 0;
@@ -735,7 +747,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Rename {
-                target: niri::WorkspaceSelector::Key('a'),
+                target: backend::WorkspaceSelector::Key('a'),
                 title: Some(ref t),
             }) if t == "My title"
         ));
@@ -747,7 +759,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Rename {
-                target: niri::WorkspaceSelector::Focused,
+                target: backend::WorkspaceSelector::Focused,
                 title: None,
             })
         ));

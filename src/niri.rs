@@ -9,7 +9,8 @@ use anyhow::{bail, Context};
 use niri_ipc::socket::Socket;
 use niri_ipc::{Action, Event, Request, Response, Window, Workspace, WorkspaceReferenceArg};
 
-use crate::cleanup::{self, wait_until_closed, CleanupConfig, Removable, Spares, CLOSE_TIMEOUT};
+use crate::backend::{OverlayEvent, PendingDelete, WorkspaceSelector};
+use crate::cleanup::{self, wait_until_closed, Removable, Spares, CLOSE_TIMEOUT};
 use crate::events::{self, Stream};
 use crate::programs::match_apps;
 
@@ -678,15 +679,6 @@ fn move_workspace_to_focused_output_impl(
     )
 }
 
-/// The workspace a command acts on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceSelector {
-    /// The dynamic workspace with this key.
-    Key(char),
-    /// The focused workspace, which must be dynamic.
-    Focused,
-}
-
 /// Whether a workspace other than `except_id` is named `name`, as niri compares names.
 fn name_taken(workspaces: &[Workspace], except_id: u64, name: &str) -> bool {
     workspaces.iter().any(|w| {
@@ -786,7 +778,7 @@ fn retitle_workspace_impl(
 /// its cleanup thread.
 pub static SPARES: Spares = Spares::new();
 
-struct Cleanup<C>(C);
+pub struct Cleanup<C>(pub C);
 
 impl<C: NiriClient> cleanup::Source for Cleanup<C> {
     fn subscribe(&mut self, timeout: Duration) -> anyhow::Result<Stream> {
@@ -816,11 +808,6 @@ impl<C: NiriClient> cleanup::Source for Cleanup<C> {
     fn spawn(&mut self, argv: &[String]) -> anyhow::Result<()> {
         spawn_with(&mut self.0, argv)
     }
-}
-
-/// Remove empty workspaces for the life of the process; see [`cleanup::run`].
-pub fn run_event_cleanup(mut config: impl FnMut() -> Option<CleanupConfig>) {
-    cleanup::run(&mut Cleanup(SocketClient), &SPARES, &mut config);
 }
 
 /// The prefix-matching workspaces that are empty, unfocused and inactive.
@@ -890,15 +877,6 @@ fn triggers_cleanup(event: &Event) -> bool {
     )
 }
 
-/// Overlay-relevant compositor changes, coarsened from the niri event stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayEvent {
-    /// Focus may have moved (workspace activation or window focus change).
-    FocusChanged,
-    /// Workspaces or windows changed; overlay cards may be stale.
-    Structural,
-}
-
 fn classify_event(event: &Event) -> Option<OverlayEvent> {
     match event {
         Event::WorkspacesChanged { .. }
@@ -928,14 +906,6 @@ pub fn run_overlay_event_stream(alive: &AtomicBool, on_event: &mut dyn FnMut(Ove
 
 pub fn spawn(command: &[String]) -> anyhow::Result<()> {
     spawn_with(&mut SocketClient, command)
-}
-
-/// A workspace whose windows were asked to close, for [`finish_delete`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct PendingDelete {
-    pub id: u64,
-    /// Full name at lookup, title included.
-    pub name: String,
 }
 
 const CLOSE_POLL: Duration = Duration::from_millis(100);
