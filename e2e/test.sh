@@ -865,6 +865,19 @@ test_cli_switch_ask_fills_in_the_rest() {
     until_true focused_is "dyn-q Mine" && until_true has_mark "ask-develop-x"
 }
 
+# One Tab leaves the option list, and the option typed in full wins over the longer ones above it.
+test_form_tab_reaches_the_next_field() {
+    add_ask_template && "$h" overlay switch p --ask --template ask || return 1
+    "$h" type dev && "$h" type -k Tab && "$h" type proj && "$h" type -k Return || return 1
+    "$h" closed && until_true has_mark "ask-dev-proj"
+}
+
+test_cli_switch_ask_replaces_another_form() {
+    add_bound_templates && add_ask_template && "$h" daemon && "$h" overlay switch g --ask || return 1
+    "$h" app switch g --ask --template ask --var branch=dev && sleep 0.5 && "$h" open || return 1
+    "$h" type proj && "$h" type -k Return && "$h" closed && until_true has_mark "ask-dev-proj"
+}
+
 test_cli_switch_ask_skips_the_overlay() {
     local err status
     add_bound_templates || return 1
@@ -1111,6 +1124,8 @@ tests=(
     cli_switch_ask_escape_closes
     cli_switch_ask_picks_a_template
     cli_switch_ask_via_daemon
+    cli_switch_ask_replaces_another_form
+    form_tab_reaches_the_next_field
     overlay_card_click_switches
     overlay_bound_template_skips_picker
     overlay_bound_template_form

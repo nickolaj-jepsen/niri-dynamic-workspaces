@@ -37,6 +37,8 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 - The daemon's `auto_delete_empty` cleanup no longer removes a workspace you switch to while it is removing others.
 - An empty `name` in a `[workspace.KEY]` table counts as unset instead of hiding the workspace's title on its card.
 - Config problems are listed in the order of the file instead of a random one.
+- Typing an option's full name in a template form selects that option, even when a longer one that starts the same is listed first.
+- Tab in a template form moves from a list to the next field instead of stopping on the list, where typing was lost.
 - A long title no longer widens its card and pushes the keys beside it out of line.
 
 ## [0.13.0] - 2026-09-23
