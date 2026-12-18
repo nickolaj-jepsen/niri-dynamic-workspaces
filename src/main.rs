@@ -248,10 +248,10 @@ fn fail(cmdline: &ApplicationCommandLine, msg: &str) {
 /// caller can tell, and a daemon may be the one handling the call.
 const NO_TERMINAL: &str = "no-terminal";
 
-/// Whether someone may be reading what this process prints. A keybind's
-/// process has no terminal.
+/// Whether someone may be reading what this process prints. Not judged by
+/// stdin: a keybind's process can inherit the compositor's own terminal there.
 fn has_terminal() -> bool {
-    io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal()
+    io::stdout().is_terminal() || io::stderr().is_terminal()
 }
 
 /// Add [`NO_TERMINAL`] to this call's options if it applies, and have GIO go

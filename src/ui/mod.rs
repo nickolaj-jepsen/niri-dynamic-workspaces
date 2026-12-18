@@ -188,7 +188,13 @@ impl View {
     fn widget_name(&self) -> String {
         match self {
             Self::Grid(mode) => mode.widget_name().to_owned(),
-            Self::Ask(ask) => format!("ask-{}", ask.ch),
+            // With the template, so a keybind for another one replaces the form.
+            Self::Ask(ask) => match &ask.question {
+                Question::Template => format!("ask-{}", ask.ch),
+                Question::Variables { template, .. } => {
+                    format!("ask-{}-{}", ask.ch, template.name)
+                }
+            },
         }
     }
 
@@ -758,6 +764,14 @@ fn build_problems_line(problems: &[String], from_config: usize) -> Option<Label>
     )
 }
 
+/// Add the config-problems line, if there is one, to a view that opens the overlay.
+fn append_problems(container: &GtkBox, session: &OverlaySession) {
+    let from_config = session.config.diagnostics.len();
+    if let Some(line) = build_problems_line(&session.problems, from_config) {
+        container.append(&line);
+    }
+}
+
 /// Whether a Delete-mode press on `ch` only arms it: with confirmation on,
 /// a workspace with windows needs a second press of the same key.
 fn needs_confirmation(enabled: bool, ch: char, window_count: usize, armed: Option<char>) -> bool {
@@ -889,9 +903,7 @@ fn populate_overlay(
         hint.add_css_class("confirm");
     }
     container.append(&footer);
-    if let Some(line) = build_problems_line(&session.problems, config.diagnostics.len()) {
-        container.append(&line);
-    }
+    append_problems(&container, session);
     container.append(&error_revealer);
     container.append(&build_mode_tabs(&ctx, mode));
 
@@ -980,11 +992,17 @@ fn act_on_scratchpad(name: &str, ctx: &ActionContext) {
 /// overlay, unless the scratchpad has a window to take it.
 fn close_and_toggle_scratchpad(name: &str, ctx: &ActionContext) {
     let display = WidgetExt::display(&ctx.window);
+    // Closing the window takes it from the application.
+    let app = ctx.window.application();
     end_preview(&ctx.session);
     finish(ctx);
     display.sync();
     if let Err(e) = backend::current().toggle_scratchpad(name) {
-        eprintln!("warning: failed to toggle scratchpad '{name}': {e:#}");
+        let error = format!("failed to toggle scratchpad '{name}': {e:#}");
+        eprintln!("warning: {error}");
+        if let Some(app) = app {
+            notify::send_held(&app, ctx.mode.failure_title(), &error);
+        }
     }
 }
 

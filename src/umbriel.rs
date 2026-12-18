@@ -850,9 +850,14 @@ impl Client {
     /// Whether `ws` is nobody's: neither kept by a rule nor declared in the
     /// user's own config, which `persistent = false` there makes look alike.
     /// A workspace deleted while its program was starting comes back this way
-    /// once the window opens.
+    /// once the window opens. Never while a runtime override hides what the
+    /// config declares.
     fn is_orphan(&self, ws: &NativeWorkspace) -> anyhow::Result<bool> {
-        Ok(ws.named && !ws.persistent && !self.active_rules()?.declares(&ws.name))
+        if !ws.named || ws.persistent {
+            return Ok(false);
+        }
+        let active = self.active_rules()?;
+        Ok(!active.overridden && !active.declares(&ws.name))
     }
 
     /// Give `ws`, one of the `live` workspaces, a rule again when it is an
@@ -2674,6 +2679,14 @@ mod tests {
             assert_eq!(fake.world().focused().name, "dyn-b");
             assert_eq!(rules_in(&include).keys().collect::<Vec<_>>(), ["dyn-b"]);
         }
+    }
+
+    #[test]
+    fn nothing_is_taken_for_a_leftover_under_a_runtime_override() {
+        let (client, fake, _, window) = orphaned("late-override");
+        fake.world().overridden = true;
+        assert!(delete(&client, 'a').is_err());
+        assert_eq!(fake.world().named("dyn-a").unwrap().windows, [window]);
     }
 
     #[test]

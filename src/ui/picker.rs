@@ -13,10 +13,10 @@ use super::keys;
 use super::metrics::{apply_scaled_css, KeyboardMetrics};
 use super::variables::show_variable_input;
 use super::{
-    attach_close_on_backdrop_click, build_hint_footer, create_error_revealer, display_key_char,
-    format_workspace_display, leave_subview, matches_close_keybind, new_key_controller,
-    remove_app_controllers, scroll_to_child, switch_and_close, wrap_in_backdrop, wrap_index,
-    ActionContext, Opener,
+    append_problems, attach_close_on_backdrop_click, build_hint_footer, create_error_revealer,
+    display_key_char, format_workspace_display, leave_subview, matches_close_keybind,
+    new_key_controller, remove_app_controllers, scroll_to_child, switch_and_close,
+    wrap_in_backdrop, wrap_index, ActionContext, Opener,
 };
 
 /// An option in the template picker: a template, or `None` for the built-in "Empty".
@@ -232,6 +232,9 @@ pub(super) fn show_template_picker(ch: char, ctx: &ActionContext) {
             "Escape cancel",
         ],
     ));
+    if ctx.session.asked {
+        append_problems(&container, &ctx.session);
+    }
 
     wrap_in_backdrop(window, &container);
 

@@ -29,9 +29,9 @@ pub(super) struct StaticWorkspaceInfo {
     is_active: bool,
     is_urgent: bool,
     is_empty: bool,
-    window_count: usize,
-    /// As on [`DynWorkspaceInfo`], for an unnamed workspace.
-    app: Option<String>,
+    /// As on [`DynWorkspaceInfo`], with the window count, for an unnamed
+    /// workspace. A named card shows neither, so neither may rebuild the grid.
+    app: Option<(String, usize)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -293,12 +293,12 @@ fn build_static_workspace_infos(
             is_active: !ws.is_focused && ws.is_active,
             is_urgent: ws.is_urgent || urgent_ws_ids.contains(&ws.id),
             is_empty: !counts.contains_key(&ws.id),
-            window_count: counts.get(&ws.id).copied().unwrap_or(0),
             app: ws
                 .name
                 .is_none()
                 .then(|| workspace_app(ws, windows, config))
-                .flatten(),
+                .flatten()
+                .map(|app| (app, counts.get(&ws.id).copied().unwrap_or(0))),
         })
         .collect()
 }
@@ -460,8 +460,8 @@ fn short_app_id(app_id: &str) -> &str {
         && parts.iter().all(|part| !part.is_empty())
         && parts[0].chars().all(|c| c.is_ascii_lowercase());
     match parts.as_slice() {
-        // `org.telegram.desktop`
-        [.., app, "desktop"] if is_reverse_dns => app,
+        // `org.telegram.desktop`, `org.gnome.Nautilus.Devel`
+        [.., app, "desktop" | "Devel"] if is_reverse_dns => app,
         [.., app] if is_reverse_dns => app,
         _ => app_id,
     }
@@ -693,8 +693,8 @@ fn build_static_card(
         .build();
     tooltip_when_ellipsized(&name_label);
     inner.append(&name_label);
-    if let Some(ref app) = info.app {
-        add_app(&card, &inner, app, info.window_count, 2);
+    if let Some((ref app, window_count)) = info.app {
+        add_app(&card, &inner, app, window_count, 2);
     }
 
     if !is_disabled {
@@ -1023,6 +1023,7 @@ pub(super) mod tests {
             ("com.mitchellh.ghostty", "ghostty"),
             ("com.github.wwmm.easyeffects", "easyeffects"),
             ("org.telegram.desktop", "telegram"),
+            ("org.gnome.Nautilus.Devel", "Nautilus"),
             ("steam_app_1234", "steam_app_1234"),
             // Dots that separate no domain.
             ("gimp-2.10", "gimp-2.10"),
@@ -1108,8 +1109,7 @@ pub(super) mod tests {
         ];
         let windows = [test_window(1, 1, "kitty"), test_window(2, 2, "kitty")];
         let infos = build_static_workspace_infos(&workspaces, &windows, &default_test_config());
-        assert_eq!(infos[0].app.as_deref(), Some("kitty"));
-        assert_eq!(infos[0].window_count, 1);
+        assert_eq!(infos[0].app, Some(("kitty".to_string(), 1)));
         assert_eq!(infos[1].app, None);
     }
 
@@ -1516,6 +1516,18 @@ pub(super) mod tests {
             with(&workspaces, "kitty", "slack"),
             with(&workspaces, "firefox", "slack")
         );
+    }
+
+    #[test]
+    fn grid_model_counts_windows_only_on_unnamed_static_cards() {
+        let config = default_test_config();
+        let with = |name: Option<&str>, count: u64| {
+            let windows: Vec<_> = (1..=count).map(|id| test_window(id, 10, "kitty")).collect();
+            let workspaces = [test_workspace(10, name, true)];
+            GridModel::new(&workspaces, &windows, Ok(Vec::new()), &config)
+        };
+        assert_eq!(with(Some("web"), 1), with(Some("web"), 2));
+        assert_ne!(with(None, 1), with(None, 2));
     }
 
     #[test]

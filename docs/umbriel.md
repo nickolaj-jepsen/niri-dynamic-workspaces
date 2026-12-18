@@ -86,6 +86,8 @@ without directories, just as it starts without workspace titles.
   program. Its window brings the workspace back, without its title and directory.
   It is app-owned all the same: you can switch to, rename or delete it. Deleting
   it runs no `on_delete` hooks again, unless you switched to or renamed it first.
+  The same goes for any workspace with the prefix and a key as its name that no
+  Umbriel config declares, such as one from `workspace-switch dyn-x --create`.
 - Programs use Umbriel's `spawn` action, whose launch activation token opens a
   program's first window on the new workspace even after you switch away. A
   program that hands over to a running instance can lose the token; its window

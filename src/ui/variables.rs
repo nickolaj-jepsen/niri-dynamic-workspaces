@@ -25,14 +25,15 @@ use crate::config::{Select, Template, TemplateVariable, VariableType};
 use super::metrics::{apply_scaled_css, KeyboardMetrics};
 use super::picker::show_template_picker;
 use super::{
-    attach_close_on_backdrop_click, build_hint_footer, create_error_revealer,
+    append_problems, attach_close_on_backdrop_click, build_hint_footer, create_error_revealer,
     format_workspace_display, leave_subview, matches_close_keybind, new_key_controller,
     remove_app_controllers, scroll_to_child, show_error, switch_and_close, wrap_in_backdrop,
     wrap_index, ActionContext, Opener,
 };
 
 /// Filter `options` by fuzzy-matching against `query`, returning indices sorted
-/// by match score (best first). An empty query returns all indices in order.
+/// by match score (best first), an option equal to `query` before all others:
+/// a longer one can score as high. An empty query returns all indices in order.
 fn fuzzy_filter(query: &str, options: &[String], matcher: &mut Matcher) -> Vec<usize> {
     if query.is_empty() {
         return (0..options.len()).collect();
@@ -53,7 +54,7 @@ fn fuzzy_filter(query: &str, options: &[String], matcher: &mut Matcher) -> Vec<u
             pattern.score(haystack, matcher).map(|s| (i, s))
         })
         .collect();
-    scored.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
+    scored.sort_by_key(|&(i, score)| (options[i] != query, std::cmp::Reverse(score)));
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -172,17 +173,6 @@ fn offer_given(mut options: Vec<String>, given: &str, unmatched: Unmatched) -> V
         _ => {}
     }
     options
-}
-
-/// The matches for the value `given` for the variable, with the option it
-/// names first: fuzzy matching can rank a longer one as high.
-fn given_matches(given: &str, options: &[String]) -> Vec<usize> {
-    let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
-    let mut hits = fuzzy_filter(given, options, &mut matcher);
-    if let Some(at) = hits.iter().position(|&i| options[i] == given) {
-        hits[..=at].rotate_right(1);
-    }
-    hits
 }
 
 /// Text for the row under the match list: what Enter does when nothing
@@ -593,11 +583,14 @@ fn build_fuzzy_select(
         .propagate_natural_height(true)
         // Otherwise it reports the ellipsized rows' minimum as its natural width.
         .propagate_natural_width(true)
+        // Otherwise Tab stops on the list, where typing is lost.
+        .can_focus(false)
         .child(&list_box)
         .build();
     row.append(&scrolled);
 
-    let filtered = Rc::new(RefCell::new(given_matches(given, &options)));
+    let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+    let filtered = Rc::new(RefCell::new(fuzzy_filter(given, &options, &mut matcher)));
     let options = Rc::new(options);
     let selected = Rc::new(Cell::new(0_usize));
     let rows = Rc::new(rows);
@@ -617,7 +610,7 @@ fn build_fuzzy_select(
         let selected = selected.clone();
         let rows = rows.clone();
         let scrolled = scrolled.clone();
-        let matcher = RefCell::new(Matcher::new(MatcherConfig::DEFAULT));
+        let matcher = RefCell::new(matcher);
         search_entry.connect_changed(move |entry| {
             let hits = fuzzy_filter(&entry.text(), &options, &mut matcher.borrow_mut());
             selected.set(0);
@@ -819,6 +812,9 @@ pub(super) fn show_variable_input(
         &metrics,
         &["Enter create", "\u{2191}\u{2193} navigate", escape_hint],
     ));
+    if ctx.session.asked {
+        append_problems(&container, &ctx.session);
+    }
 
     wrap_in_backdrop(window, &container);
 
@@ -978,14 +974,15 @@ mod tests {
     }
 
     #[test]
-    fn given_matches_put_the_named_option_first() {
+    fn fuzzy_filter_puts_the_named_option_first() {
         let options = strings(&["develop", "main", "dev", "dev-2"]);
-        let hits = given_matches("dev", &options);
+        let matches = |query| fuzzy_filter(query, &options, &mut test_matcher());
+        let hits = matches("dev");
         assert_eq!(hits[0], 2);
         assert_eq!(hits.len(), 3, "the other matches stay");
         // One that names none is only a search.
-        assert_eq!(given_matches("mai", &options), [1]);
-        assert_eq!(given_matches("", &options), [0, 1, 2, 3]);
+        assert_eq!(matches("mai"), [1]);
+        assert_eq!(matches(""), [0, 1, 2, 3]);
     }
 
     #[test]
