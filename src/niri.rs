@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::AtomicBool;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use niri_ipc::socket::Socket;
 use niri_ipc::{Action, Event, Request, Response, Window, Workspace, WorkspaceReferenceArg};
+
+use crate::cleanup::{self, wait_until_closed, CleanupConfig, Removable, Spares, CLOSE_TIMEOUT};
+use crate::events::{self, Stream};
+use crate::programs::match_apps;
 
 /// Transport for niri IPC requests.
 ///
@@ -318,39 +321,6 @@ const PLACEMENT_TIMING: PlacementTiming = PlacementTiming {
 /// remap and resize during startup.
 const STABLE_POLLS: u32 = 3;
 
-/// A command word without any leading path.
-fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
-/// Check whether a window's `app_id` matches an executable name.
-/// Splits the `app_id` on `.` and checks if any segment equals the executable (case-insensitive).
-fn app_id_matches(app_id: &str, exe: &str) -> bool {
-    app_id
-        .split('.')
-        .any(|segment| segment.eq_ignore_ascii_case(exe))
-}
-
-/// Whether a command word names the window's app: its basename is a segment
-/// of the app id (`firefox`, `org.mozilla.firefox`) or the whole of it
-/// (`com.slack.Slack`).
-fn word_matches(app_id: &str, word: &str) -> bool {
-    // `code ~/dev/` has an empty basename, which would match an empty app id.
-    let name = basename(word);
-    !name.is_empty() && (app_id_matches(app_id, name) || app_id.eq_ignore_ascii_case(name))
-}
-
-/// Whether a word after the first names the window's app, as with the
-/// program a wrapper starts: `flatpak run com.slack.Slack`, `uwsm app --
-/// kitty`, `env FOO=1 foot`, `sh -c '...; exec foot'`.
-fn later_word_matches(command: &[String], app_id: &str) -> bool {
-    command
-        .iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
-        .any(|word| word_matches(app_id, word))
-}
-
 /// Watch for the programs' windows. One that opens on another workspace,
 /// because the user switched away, is moved to the programs' workspace
 /// without focus; with two or more programs, the columns are then put in
@@ -593,35 +563,12 @@ fn apply_column_order(
     Ok(())
 }
 
-/// Pair each command with a distinct window by app id, in command order;
-/// `None` where no window matches.
-///
-/// Every executable is matched before any later word, so a direct `kitty`
-/// keeps its window from a `uwsm app -- kitty`. Windows without an app id
-/// never match.
+/// [`match_apps`] for niri's windows; one without an app id never matches.
 fn match_windows(commands: &[Vec<String>], windows: &[Window]) -> Vec<Option<u64>> {
-    let mut unclaimed: Vec<(u64, &str)> = windows
+    let windows = windows
         .iter()
-        .filter_map(|w| Some((w.id, w.app_id.as_deref()?)))
-        .collect();
-    let mut claim = |matches: &dyn Fn(&str) -> bool| {
-        let i = unclaimed.iter().position(|&(_, app_id)| matches(app_id))?;
-        Some(unclaimed.remove(i).0)
-    };
-
-    let mut slots: Vec<Option<u64>> = commands
-        .iter()
-        .map(|command| {
-            let program = command.first()?;
-            claim(&|app_id| word_matches(app_id, program))
-        })
-        .collect();
-    for (slot, command) in slots.iter_mut().zip(commands) {
-        if slot.is_none() {
-            *slot = claim(&|app_id| later_word_matches(command, app_id));
-        }
-    }
-    slots
+        .filter_map(|w| Some((w.id, w.app_id.as_deref()?)));
+    match_apps(commands, windows)
 }
 
 /// Move a window to an existing workspace by id; `None` moves the focused
@@ -835,187 +782,75 @@ fn retitle_workspace_impl(
     Ok(ch)
 }
 
-/// How long cleanup leaves a workspace created with programs alone, so it is
-/// not removed while they start: past the placement's 15 s watch and the
-/// cleanup's confirming pass.
-pub const SPAWN_GRACE: Duration = Duration::from_secs(20);
-
-/// Workspaces the daemon's cleanup must leave alone: each until a deadline,
-/// and the open overlay's origin until it closes.
-struct SpareRegistry {
-    until: BTreeMap<u64, Instant>,
-    /// Apart from `until`, so closing the overlay never cuts a deadline short.
-    overlay_origin: Option<u64>,
-}
-
-impl SpareRegistry {
-    const fn new() -> Self {
-        Self {
-            until: BTreeMap::new(),
-            overlay_origin: None,
-        }
-    }
-
-    /// Spare `id` until `until`, never shortening an earlier spare.
-    fn spare(&mut self, id: u64, until: Instant) {
-        let deadline = self.until.entry(id).or_insert(until);
-        *deadline = (*deadline).max(until);
-    }
-
-    /// Replace the overlay's origin; returns whether another one stopped
-    /// being spared.
-    fn set_overlay_origin(&mut self, id: Option<u64>) -> bool {
-        std::mem::replace(&mut self.overlay_origin, id).is_some_and(|old| Some(old) != id)
-    }
-
-    fn is_spared(&self, id: u64, now: Instant) -> bool {
-        self.overlay_origin == Some(id) || self.until.get(&id).is_some_and(|&until| until > now)
-    }
-
-    /// Forget the spares that ran out and return the earliest one left.
-    fn next_deadline(&mut self, now: Instant) -> Option<Instant> {
-        self.until.retain(|_, until| *until > now);
-        self.until.values().min().copied()
-    }
-}
-
 /// Process-wide: overlay and forwarded CLI actions run in the daemon, next to
 /// its cleanup thread.
-static SPARED: Mutex<SpareRegistry> = Mutex::new(SpareRegistry::new());
+pub static SPARES: Spares = Spares::new();
 
-fn spared() -> MutexGuard<'static, SpareRegistry> {
-    SPARED.lock().unwrap_or_else(PoisonError::into_inner)
-}
+struct Cleanup<C>(C);
 
-/// Set when a spare ends early, so the cleanup loop runs again.
-static CLEANUP_POKE: AtomicBool = AtomicBool::new(false);
+impl<C: NiriClient> cleanup::Source for Cleanup<C> {
+    fn subscribe(&mut self, timeout: Duration) -> anyhow::Result<Stream> {
+        connect_event_stream(timeout)
+    }
 
-/// Keep the daemon's cleanup from removing workspace `id` before `until`.
-///
-/// Only takes effect in the process that runs the cleanup, the daemon.
-pub fn spare_workspace(id: u64, until: Instant) {
-    spared().spare(id, until);
-}
+    fn may_empty_a_workspace(&self, line: &[u8]) -> bool {
+        parse_event(line).is_some_and(|event| triggers_cleanup(&event))
+    }
 
-/// Keep the daemon's cleanup from removing `id`, the workspace an open
-/// overlay started from, until the next call; `None` once the overlay closes.
-///
-/// A hover preview moves focus away, which would leave an empty origin
-/// removable while cancelling can still return to it.
-pub fn set_overlay_origin(id: Option<u64>) {
-    if spared().set_overlay_origin(id) {
-        // Committing a preview sends no IPC, so no event would prompt a pass.
-        CLEANUP_POKE.store(true, Ordering::Relaxed);
+    fn removable(&mut self, prefix: &str) -> anyhow::Result<Vec<Removable>> {
+        removable_workspaces(&mut self.0, prefix)
+    }
+
+    fn remove(&mut self, _prefix: &str, workspace: &Removable) -> anyhow::Result<bool> {
+        send_action_with(
+            &mut self.0,
+            Action::UnsetWorkspaceName {
+                reference: Some(WorkspaceReferenceArg::Name(workspace.name.clone())),
+            },
+        )?;
+        // The key is free again; a workspace that reuses it starts without its directory.
+        crate::state::forget(workspace.key, &workspace.name);
+        Ok(true)
+    }
+
+    fn spawn(&mut self, argv: &[String]) -> anyhow::Result<()> {
+        spawn_with(&mut self.0, argv)
     }
 }
 
-/// What one cleanup pass needs from the config.
-#[derive(Debug)]
-pub struct CleanupConfig {
-    pub prefix: String,
-    /// Hooks run for each workspace the pass removes.
-    pub on_delete: Vec<String>,
+/// Remove empty workspaces for the life of the process; see [`cleanup::run`].
+pub fn run_event_cleanup(mut config: impl FnMut() -> Option<CleanupConfig>) {
+    cleanup::run(&mut Cleanup(SocketClient), &SPARES, &mut config);
 }
 
-/// Remove empty, unfocused dynamic workspaces, except spared ones, and run
-/// the on-delete hooks for each.
-///
-/// Best-effort: logs errors to stderr since this runs in the background daemon.
-pub fn cleanup_empty_workspaces(cleanup: &CleanupConfig) {
-    let is_spared = |id| spared().is_spared(id, Instant::now());
-    if let Err(e) = cleanup_empty_workspaces_impl(
-        &mut SocketClient,
-        cleanup,
-        Duration::from_millis(500),
-        &is_spared,
-    ) {
-        eprintln!("warning: failed to clean up empty workspaces: {e}");
-    }
-}
-
-/// Collect the id, name and key of prefix-matching workspaces that are
-/// empty, unfocused, inactive and not spared.
+/// The prefix-matching workspaces that are empty, unfocused and inactive.
 fn removable_workspaces(
     client: &mut impl NiriClient,
     prefix: &str,
-    is_spared: &impl Fn(u64) -> bool,
-) -> anyhow::Result<Vec<(u64, String, char)>> {
+) -> anyhow::Result<Vec<Removable>> {
     let workspaces = list_workspaces_with(client)?;
     let windows = list_windows_with(client)?;
 
     let window_ws_ids: HashSet<u64> = windows.iter().filter_map(|w| w.workspace_id).collect();
 
     Ok(workspaces
-        .iter()
+        .into_iter()
+        .filter(|ws| !ws.is_focused && !ws.is_active && !window_ws_ids.contains(&ws.id))
         .filter_map(|ws| {
-            let name = ws.name.as_ref()?;
-            let (key, _) = crate::config::parse_dynamic_name(name, prefix)?;
-            if ws.is_focused || ws.is_active || window_ws_ids.contains(&ws.id) || is_spared(ws.id) {
-                return None;
-            }
-            Some((ws.id, name.clone(), key))
+            let name = ws.name?;
+            let (key, _) = crate::config::parse_dynamic_name(&name, prefix)?;
+            Some(Removable {
+                id: ws.id,
+                key,
+                name,
+            })
         })
         .collect())
 }
 
-/// `is_spared` is asked again in the confirming pass, so a spare that starts
-/// between the passes still counts.
-fn cleanup_empty_workspaces_impl(
-    client: &mut impl NiriClient,
-    cleanup: &CleanupConfig,
-    confirm_delay: Duration,
-    is_spared: &impl Fn(u64) -> bool,
-) -> anyhow::Result<()> {
-    // Two passes: a workspace mid-creation is briefly named but still empty
-    // and unfocused, so only unset names that qualify again after a delay.
-    let candidates: HashSet<u64> = removable_workspaces(client, &cleanup.prefix, is_spared)?
-        .into_iter()
-        .map(|(id, _, _)| id)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(());
-    }
-
-    thread::sleep(confirm_delay);
-
-    for (id, name, key) in removable_workspaces(client, &cleanup.prefix, is_spared)? {
-        if !candidates.contains(&id) {
-            continue;
-        }
-        send_action_with(
-            client,
-            Action::UnsetWorkspaceName {
-                reference: Some(WorkspaceReferenceArg::Name(name.clone())),
-            },
-        )?;
-        // The key is free again; a workspace that reuses it starts without its directory.
-        crate::state::forget(key, &name);
-        let env = crate::config::build_hook_env(&name, key, None, &HashMap::new());
-        run_hooks_with(client, &cleanup.on_delete, &env);
-    }
-
-    Ok(())
-}
-
-/// Subscribe to niri's event stream and run cleanup when workspaces may become empty.
-///
-/// `source` is consulted before each cleanup pass; it returns what the pass
-/// needs, or `None` to skip cleanup (auto-delete disabled).
-///
-/// Reconnects automatically if the socket drops (e.g. niri restarts).
-pub fn run_event_cleanup(mut source: impl FnMut() -> Option<CleanupConfig>) {
-    loop {
-        if let Err(e) = event_cleanup_loop(&mut source) {
-            eprintln!("warning: event cleanup failed: {e:#}, reconnecting in 5s\u{2026}");
-            thread::sleep(Duration::from_secs(5));
-        }
-    }
-}
-
-/// Connect to niri and subscribe to the event stream.
-///
-/// Returns a buffered reader over the socket, ready to read events line-by-line.
-fn connect_event_stream() -> anyhow::Result<BufReader<UnixStream>> {
+/// Connect to niri and subscribe to the event stream, whose reads time out
+/// after `timeout`.
+fn connect_event_stream(timeout: Duration) -> anyhow::Result<Stream> {
     let socket_path =
         std::env::var_os(niri_ipc::socket::SOCKET_PATH_ENV).context("NIRI_SOCKET not set")?;
     let stream = UnixStream::connect(socket_path).context("failed to connect to niri")?;
@@ -1031,51 +866,16 @@ fn connect_event_stream() -> anyhow::Result<BufReader<UnixStream>> {
         serde_json::from_str(&buf).context("failed to parse response")?;
     reply.map_err(|msg| anyhow::anyhow!(msg))?;
 
-    Ok(reader)
+    reader
+        .get_ref()
+        .set_read_timeout(Some(timeout))
+        .context("failed to set read timeout")?;
+    Ok(Stream::new(Box::new(reader)))
 }
 
-/// Trailing-edge debounce: due once events have been quiet for `quiet`, or
-/// `max_wait` after the first pending event so a busy stream cannot starve it.
-/// Also due at a [`Debouncer::recheck_at`] time, event or not.
-pub(crate) struct Debouncer {
-    quiet: Duration,
-    max_wait: Duration,
-    /// `(first, last)` event times since the last [`Debouncer::clear`].
-    pending: Option<(Instant, Instant)>,
-    recheck: Option<Instant>,
-}
-
-impl Debouncer {
-    pub(crate) const fn new(quiet: Duration, max_wait: Duration) -> Self {
-        Self {
-            quiet,
-            max_wait,
-            pending: None,
-            recheck: None,
-        }
-    }
-
-    pub(crate) fn on_event(&mut self, now: Instant) {
-        let first = self.pending.map_or(now, |(first, _)| first);
-        self.pending = Some((first, now));
-    }
-
-    /// Also be due at `at`, until the next [`Debouncer::clear`].
-    pub(crate) fn recheck_at(&mut self, at: Option<Instant>) {
-        self.recheck = at;
-    }
-
-    pub(crate) fn due(&self, now: Instant) -> bool {
-        self.recheck.is_some_and(|at| now >= at)
-            || self.pending.is_some_and(|(first, last)| {
-                now.duration_since(last) >= self.quiet || now.duration_since(first) >= self.max_wait
-            })
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.pending = None;
-        self.recheck = None;
-    }
+/// `None` when the line does not parse, such as a variant from a newer niri.
+fn parse_event(line: &[u8]) -> Option<Event> {
+    serde_json::from_slice(line).ok()
 }
 
 /// Whether an event can leave a dynamic workspace empty and unfocused.
@@ -1088,66 +888,6 @@ fn triggers_cleanup(event: &Event) -> bool {
             | Event::WorkspaceActivated { .. }
             | Event::WorkspacesChanged { .. }
     )
-}
-
-fn is_read_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
-}
-
-/// Read the next line of a niri event stream and parse it as an [`Event`].
-///
-/// Returns `Ok(None)` when the read times out or the line does not parse
-/// (e.g. a variant from a newer niri). On a timeout the partial line stays in
-/// `buf` for the next call; `buf` holds bytes, so a UTF-8 sequence cut by the
-/// timeout survives. `buf` must be empty on the first call.
-///
-/// # Errors
-/// When the stream closes or a read fails with anything but a timeout.
-fn read_event(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> anyhow::Result<Option<Event>> {
-    match reader.read_until(b'\n', buf) {
-        Ok(0) => bail!("niri event stream closed"),
-        Ok(_) => {
-            let event = serde_json::from_slice(buf).ok();
-            buf.clear();
-            Ok(event)
-        }
-        Err(e) if is_read_timeout(&e) => Ok(None),
-        Err(e) => Err(e).context("failed to read from niri socket"),
-    }
-}
-
-fn event_cleanup_loop(source: &mut impl FnMut() -> Option<CleanupConfig>) -> anyhow::Result<()> {
-    let mut reader = connect_event_stream()?;
-    // The timeout lets a pending cleanup fire when no further event arrives.
-    reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .context("failed to set read timeout")?;
-
-    let mut debouncer = Debouncer::new(Duration::from_millis(500), Duration::from_secs(2));
-    let mut buf = Vec::new();
-
-    loop {
-        if read_event(&mut reader, &mut buf)?.is_some_and(|event| triggers_cleanup(&event)) {
-            debouncer.on_event(Instant::now());
-        }
-        if CLEANUP_POKE.swap(false, Ordering::Relaxed) {
-            debouncer.on_event(Instant::now());
-        }
-
-        if debouncer.due(Instant::now()) {
-            debouncer.clear();
-            if let Some(cleanup) = source() {
-                cleanup_empty_workspaces(&cleanup);
-            }
-            // A spared workspace can be removable once its spare runs out,
-            // with no event to say so.
-            debouncer.recheck_at(spared().next_deadline(Instant::now()));
-        }
-    }
 }
 
 /// Overlay-relevant compositor changes, coarsened from the niri event stream.
@@ -1176,87 +916,18 @@ fn classify_event(event: &Event) -> Option<OverlayEvent> {
 
 /// Forward overlay-relevant niri events to `on_event` while `alive` is true.
 ///
-/// Intended for a dedicated thread. Uses a socket read timeout so the loop
-/// notices `alive` flipping even when no events arrive, and reconnects if
-/// the socket drops.
-pub fn run_overlay_event_stream(
-    alive: &std::sync::atomic::AtomicBool,
-    mut on_event: impl FnMut(OverlayEvent),
-) {
-    while alive.load(std::sync::atomic::Ordering::Relaxed) {
-        match overlay_event_loop(alive, &mut on_event) {
-            Ok(()) => break,
-            Err(e) => {
-                eprintln!(
-                    "warning: overlay event stream failed: {e:#}, reconnecting in 1s\u{2026}"
-                );
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
-    }
+/// Intended for a dedicated thread.
+pub fn run_overlay_event_stream(alive: &AtomicBool, on_event: &mut dyn FnMut(OverlayEvent)) {
+    events::forward_to_overlay(
+        alive,
+        || connect_event_stream(events::OVERLAY_TIMEOUT),
+        |line| classify_event(&parse_event(line?)?),
+        on_event,
+    );
 }
 
-fn overlay_event_loop(
-    alive: &std::sync::atomic::AtomicBool,
-    on_event: &mut impl FnMut(OverlayEvent),
-) -> anyhow::Result<()> {
-    let reader = &mut connect_event_stream()?;
-    reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .context("failed to set read timeout")?;
-
-    let mut buf = Vec::new();
-    while alive.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(event) = read_event(reader, &mut buf)?
-            .as_ref()
-            .and_then(classify_event)
-        {
-            on_event(event);
-        }
-    }
-    Ok(())
-}
-
-/// Runs its arguments in order, each in its own `sh -c`, so a hook that
-/// exits or fails to parse cannot stop the ones after it.
-const HOOK_RUNNER: &str = r#"for hook in "$@"; do sh -c "$hook"; done"#;
-
-/// The argument vector that runs `commands` through [`HOOK_RUNNER`] with
-/// `env` set, or `None` when there are no commands.
-///
-/// niri's `Spawn` takes no environment, so `env` sets it. Every name in
-/// `env` must be a valid variable name, so that `env` never reads an entry
-/// as an option.
-fn hook_spawn_command(commands: &[String], env: &[(String, String)]) -> Option<Vec<String>> {
-    if commands.is_empty() {
-        return None;
-    }
-    let mut argv = vec!["env".to_string()];
-    argv.extend(env.iter().map(|(name, value)| format!("{name}={value}")));
-    argv.extend(["sh", "-c", HOOK_RUNNER, "niri-dynamic-workspaces"].map(String::from));
-    argv.extend(commands.iter().cloned());
-    Some(argv)
-}
-
-fn run_hooks_with(client: &mut impl NiriClient, commands: &[String], env: &[(String, String)]) {
-    let Some(command) = hook_spawn_command(commands, env) else {
-        return;
-    };
-    // The workspace action already happened; a hook launch failure must not fail it.
-    if let Err(e) = spawn_with(client, &command) {
-        eprintln!("warning: failed to launch hooks: {e:#}");
-    }
-}
-
-/// Have niri run hook `commands` in the background, one after another, each
-/// through `sh -c` with `env` set.
-///
-/// Like `programs`, hooks run in niri's environment and outlive this process;
-/// their output is discarded. A launch failure is logged to stderr. No-op if
-/// `commands` is empty.
-pub fn run_hooks(commands: &[String], env: &[(String, String)]) {
-    run_hooks_with(&mut SocketClient, commands, env);
+pub fn spawn(command: &[String]) -> anyhow::Result<()> {
+    spawn_with(&mut SocketClient, command)
 }
 
 /// A workspace whose windows were asked to close, for [`finish_delete`].
@@ -1267,8 +938,6 @@ pub struct PendingDelete {
     pub name: String,
 }
 
-/// How long [`finish_delete`] waits for the windows to close.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_POLL: Duration = Duration::from_millis(100);
 
 /// Ask every window on the workspace for `ch` to close, keeping its name
@@ -1278,11 +947,7 @@ const CLOSE_POLL: Duration = Duration::from_millis(100);
 /// When no workspace has key `ch`, or an IPC call fails.
 pub fn begin_delete(prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
     let pending = begin_delete_impl(&mut SocketClient, prefix, ch)?;
-    // Past the wait: cleanup unsetting it under finish_delete would run on_delete twice.
-    spare_workspace(
-        pending.id,
-        Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(1),
-    );
+    SPARES.spare_closing(pending.id, CLOSE_TIMEOUT);
     Ok(pending)
 }
 
@@ -1322,24 +987,13 @@ fn finish_delete_impl(
     poll: Duration,
     timeout: Duration,
 ) -> anyhow::Result<bool> {
-    let deadline = Instant::now() + timeout;
-    loop {
+    wait_until_closed(&pending.name, timeout, poll, || {
         // Every window counts, so a save prompt opened meanwhile also keeps the name.
-        let remaining = list_windows_with(client)?
+        Ok(list_windows_with(client)?
             .iter()
             .filter(|w| w.workspace_id == Some(pending.id))
-            .count();
-        if remaining == 0 {
-            break;
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "{remaining} window(s) did not close; '{}' keeps its name",
-                pending.name
-            );
-        }
-        thread::sleep(poll);
-    }
+            .count())
+    })?;
 
     // niri acknowledges unsetting a name that is gone, so check it is still ours.
     let still_named = list_workspaces_with(client)?
@@ -2580,115 +2234,22 @@ mod tests {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn hook_spawn_command_is_none_without_hooks() {
-        assert_eq!(
-            hook_spawn_command(&[], &env_pairs(&[("NDW_WORKSPACE_KEY", "a")])),
-            None
-        );
-    }
-
-    #[test]
-    fn hook_spawn_command_sets_env_then_runs_hooks_in_order() {
-        let env = env_pairs(&[
-            ("NDW_WORKSPACE_NAME", "dyn-a My Project"),
-            ("NDW_WORKSPACE_KEY", "a"),
-        ]);
-
-        let command = hook_spawn_command(&strings(&["h1", "h2"]), &env).unwrap();
-
-        assert_eq!(
-            command,
-            strings(&[
-                "env",
-                "NDW_WORKSPACE_NAME=dyn-a My Project",
-                "NDW_WORKSPACE_KEY=a",
-                "sh",
-                "-c",
-                HOOK_RUNNER,
-                "niri-dynamic-workspaces",
-                "h1",
-                "h2",
-            ])
-        );
-    }
-
-    #[test]
-    fn hook_runner_isolates_failing_hooks() {
-        let out = std::env::temp_dir().join(format!("ndw-hook-runner-{}", std::process::id()));
-        let _ = std::fs::remove_file(&out);
-        let env = env_pairs(&[("NDW_WORKSPACE_KEY", "a"), ("OUT", out.to_str().unwrap())]);
-        let hooks = strings(&[
-            r#"echo one >>"$OUT""#,
-            "exit 3",
-            "echo 'unterminated",
-            r#"echo "$NDW_WORKSPACE_KEY" >>"$OUT""#,
-        ]);
-        let argv = hook_spawn_command(&hooks, &env).unwrap();
-
-        std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-
-        let written = std::fs::read_to_string(&out);
-        let _ = std::fs::remove_file(&out);
-        assert_eq!(written.unwrap(), "one\na\n");
-    }
-
-    #[test]
-    fn run_hooks_with_sends_one_spawn_action() {
-        let hooks = strings(&["h1", "h2"]);
-        let env = env_pairs(&[("NDW_WORKSPACE_KEY", "a")]);
-        let mut client = MockClient::new(vec![Response::Handled]);
-
-        run_hooks_with(&mut client, &hooks, &env);
-
-        assert_eq!(client.sent.len(), 1);
-        let expected = hook_spawn_command(&hooks, &env).unwrap();
-        assert!(matches!(
-            &client.sent[0],
-            Request::Action(Action::Spawn { command }) if *command == expected
-        ));
-    }
-
-    #[test]
-    fn run_hooks_with_skips_ipc_without_hooks() {
-        let mut client = MockClient::new(vec![]);
-
-        run_hooks_with(&mut client, &[], &env_pairs(&[("NDW_WORKSPACE_KEY", "a")]));
-
-        assert!(client.sent.is_empty());
-    }
-
-    #[test]
-    fn run_hooks_with_survives_ipc_failure() {
-        let mut client = MockClient::new(vec![]);
-
-        run_hooks_with(&mut client, &strings(&["h1"]), &[]);
-
-        assert_eq!(client.sent.len(), 1);
-    }
-
     /// Clean up `dyn-` workspaces with `on_delete` hooks and no confirm delay.
-    fn clean_up(
-        client: &mut MockClient,
-        on_delete: &[&str],
-        is_spared: &impl Fn(u64) -> bool,
-    ) -> anyhow::Result<()> {
-        let cleanup = CleanupConfig {
+    fn clean_up(client: MockClient, on_delete: &[&str]) -> MockClient {
+        let config = cleanup::CleanupConfig {
             prefix: "dyn-".to_string(),
             on_delete: strings(on_delete),
         };
-        cleanup_empty_workspaces_impl(client, &cleanup, Duration::ZERO, is_spared)
+        let mut source = Cleanup(client);
+        cleanup::pass(
+            &mut source,
+            &Spares::new(),
+            &mut cleanup::Failures::default(),
+            &config,
+            Duration::ZERO,
+        )
+        .unwrap();
+        source.0
     }
 
     #[test]
@@ -2703,7 +2264,7 @@ mod tests {
 
         let workspaces = vec![occupied, focused, active, empty, non_dyn];
         let windows = vec![test_window(100, 1, "firefox")];
-        let mut client = MockClient::new(vec![
+        let client = MockClient::new(vec![
             Response::Workspaces(workspaces.clone()),
             Response::Windows(windows.clone()),
             Response::Workspaces(workspaces),
@@ -2711,7 +2272,7 @@ mod tests {
             Response::Handled,
         ]);
 
-        clean_up(&mut client, &[], &|_| false).unwrap();
+        let client = clean_up(client, &[]);
 
         assert_eq!(client.sent.len(), 5);
         assert!(matches!(
@@ -2720,104 +2281,6 @@ mod tests {
                 reference: Some(WorkspaceReferenceArg::Name(n)),
             }) if n == "dyn-d"
         ));
-    }
-
-    #[test]
-    fn cleanup_skips_second_pass_when_no_candidates() {
-        let mut occupied = test_workspace(1, Some("dyn-a"), false);
-        occupied.active_window_id = Some(100);
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(vec![occupied]),
-            Response::Windows(vec![test_window(100, 1, "firefox")]),
-        ]);
-
-        clean_up(&mut client, &[], &|_| false).unwrap();
-
-        assert_eq!(client.sent.len(), 2);
-    }
-
-    #[test]
-    fn cleanup_spares_workspaces_that_change_between_passes() {
-        // dyn-a is a candidate in pass 1 but focused by pass 2 (mid-creation
-        // race); dyn-b only qualifies in pass 2 (named between passes).
-        let pass1 = vec![test_workspace(1, Some("dyn-a"), false)];
-        let mut focused_now = test_workspace(1, Some("dyn-a"), true);
-        focused_now.active_window_id = Some(100);
-        let pass2 = vec![focused_now, test_workspace(2, Some("dyn-b"), false)];
-
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(pass1),
-            Response::Windows(vec![]),
-            Response::Workspaces(pass2),
-            Response::Windows(vec![test_window(100, 1, "kitty")]),
-        ]);
-
-        clean_up(&mut client, &[], &|_| false).unwrap();
-
-        assert_eq!(client.sent.len(), 4);
-        assert!(!client
-            .sent
-            .iter()
-            .any(|r| matches!(r, Request::Action(Action::UnsetWorkspaceName { .. }))));
-    }
-
-    #[test]
-    fn cleanup_leaves_spared_workspaces() {
-        let empty = vec![
-            test_workspace(4, Some("dyn-d"), false),
-            test_workspace(5, Some("dyn-e"), false),
-        ];
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(empty.clone()),
-            Response::Windows(vec![]),
-            Response::Workspaces(empty),
-            Response::Windows(vec![]),
-            Response::Handled,
-        ]);
-
-        clean_up(&mut client, &[], &|id| id == 5).unwrap();
-
-        assert_eq!(client.sent.len(), 5);
-        assert!(matches!(
-            &client.sent[4],
-            Request::Action(Action::UnsetWorkspaceName {
-                reference: Some(WorkspaceReferenceArg::Name(n)),
-            }) if n == "dyn-d"
-        ));
-    }
-
-    #[test]
-    fn cleanup_with_only_spared_candidates_skips_second_pass() {
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(vec![test_workspace(4, Some("dyn-d"), false)]),
-            Response::Windows(vec![]),
-        ]);
-
-        clean_up(&mut client, &[], &|_| true).unwrap();
-
-        assert_eq!(client.sent.len(), 2);
-    }
-
-    #[test]
-    fn cleanup_honours_a_spare_that_starts_between_passes() {
-        let empty = vec![test_workspace(4, Some("dyn-d"), false)];
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(empty.clone()),
-            Response::Windows(vec![]),
-            Response::Workspaces(empty),
-            Response::Windows(vec![]),
-        ]);
-        let asked = std::cell::Cell::new(0);
-        // Not spared when pass 1 asks, spared when pass 2 does.
-        let is_spared = |_| {
-            asked.set(asked.get() + 1);
-            asked.get() > 1
-        };
-
-        clean_up(&mut client, &[], &is_spared).unwrap();
-
-        assert_eq!(asked.get(), 2);
-        assert_eq!(client.sent.len(), 4);
     }
 
     fn spawned_command(request: &Request) -> Option<&[String]> {
@@ -2833,7 +2296,7 @@ mod tests {
             test_workspace(4, Some("dyn-d"), false),
             test_workspace(5, Some("dyn-e Notes"), false),
         ];
-        let mut client = MockClient::new(vec![
+        let client = MockClient::new(vec![
             Response::Workspaces(empty.clone()),
             Response::Windows(vec![]),
             Response::Workspaces(empty),
@@ -2844,7 +2307,7 @@ mod tests {
             Response::Handled,
         ]);
 
-        clean_up(&mut client, &["h"], &|_| false).unwrap();
+        let client = clean_up(client, &["h"]);
 
         assert_eq!(client.sent.len(), 8);
         for (unset, spawn, name, key) in [(4, 5, "dyn-d", "d"), (6, 7, "dyn-e Notes", "e")] {
@@ -2859,117 +2322,6 @@ mod tests {
             assert!(command.contains(&format!("NDW_WORKSPACE_KEY={key}")));
             assert_eq!(command.last().map(String::as_str), Some("h"));
         }
-    }
-
-    #[test]
-    fn cleanup_failed_unset_runs_no_hooks() {
-        let empty = vec![test_workspace(4, Some("dyn-d"), false)];
-        let mut client = MockClient::new(vec![
-            Response::Workspaces(empty.clone()),
-            Response::Windows(vec![]),
-            Response::Workspaces(empty),
-            Response::Windows(vec![]),
-        ]);
-
-        assert!(clean_up(&mut client, &["h"], &|_| false).is_err());
-        assert!(!client.sent.iter().any(is_spawn));
-    }
-
-    #[test]
-    fn spare_registry_spares_until_the_deadline() {
-        let mut registry = SpareRegistry::new();
-        let t0 = Instant::now();
-        registry.spare(4, t0 + SPAWN_GRACE);
-
-        assert!(registry.is_spared(4, t0));
-        assert!(!registry.is_spared(5, t0));
-        assert!(!registry.is_spared(4, t0 + SPAWN_GRACE));
-    }
-
-    #[test]
-    fn spare_registry_keeps_the_later_deadline() {
-        let mut registry = SpareRegistry::new();
-        let t0 = Instant::now();
-        registry.spare(4, t0 + Duration::from_secs(20));
-        registry.spare(4, t0 + Duration::from_secs(5));
-
-        assert!(registry.is_spared(4, t0 + Duration::from_secs(10)));
-    }
-
-    #[test]
-    fn spare_registry_spares_the_overlay_origin_until_released() {
-        let mut registry = SpareRegistry::new();
-        let t0 = Instant::now();
-
-        assert!(!registry.set_overlay_origin(Some(4)));
-        assert!(registry.is_spared(4, t0 + Duration::from_secs(3600)));
-        assert_eq!(registry.next_deadline(t0), None);
-        // Setting the same origin again releases nothing.
-        assert!(!registry.set_overlay_origin(Some(4)));
-        assert!(registry.set_overlay_origin(Some(5)));
-        assert!(!registry.is_spared(4, t0));
-        assert!(registry.set_overlay_origin(None));
-        assert!(!registry.is_spared(5, t0));
-        assert!(!registry.set_overlay_origin(None));
-    }
-
-    #[test]
-    fn spare_registry_origin_release_keeps_a_deadline() {
-        let mut registry = SpareRegistry::new();
-        let t0 = Instant::now();
-        registry.spare(4, t0 + SPAWN_GRACE);
-        registry.set_overlay_origin(Some(4));
-        registry.set_overlay_origin(None);
-
-        assert!(registry.is_spared(4, t0));
-    }
-
-    #[test]
-    fn spare_registry_next_deadline_forgets_expired_spares() {
-        let mut registry = SpareRegistry::new();
-        let t0 = Instant::now();
-        registry.spare(4, t0 + Duration::from_secs(5));
-        registry.spare(5, t0 + Duration::from_secs(15));
-
-        assert_eq!(
-            registry.next_deadline(t0),
-            Some(t0 + Duration::from_secs(5))
-        );
-        assert_eq!(
-            registry.next_deadline(t0 + Duration::from_secs(5)),
-            Some(t0 + Duration::from_secs(15))
-        );
-        assert_eq!(registry.until.len(), 1);
-        assert_eq!(registry.next_deadline(t0 + Duration::from_secs(15)), None);
-    }
-
-    #[test]
-    fn basename_strips_leading_path() {
-        assert_eq!(basename("firefox"), "firefox");
-        assert_eq!(basename("/usr/bin/firefox"), "firefox");
-        assert_eq!(basename("/opt/my apps/firefox"), "firefox");
-    }
-
-    #[test]
-    fn app_id_matches_variants() {
-        assert!(app_id_matches("org.mozilla.firefox", "firefox"));
-        assert!(app_id_matches("org.mozilla.Firefox", "firefox")); // case insensitive
-        assert!(app_id_matches("firefox", "firefox")); // no dots
-        assert!(!app_id_matches("org.mozilla.firefox", "chrome")); // no match
-        assert!(!app_id_matches("org.mozilla.firefox", "fire")); // partial segment
-    }
-
-    #[test]
-    fn word_matches_segments_and_whole_ids() {
-        assert!(word_matches("org.mozilla.firefox", "/usr/bin/firefox"));
-        assert!(word_matches("com.slack.Slack", "com.slack.slack"));
-        // A flatpak's exported launcher.
-        assert!(word_matches(
-            "com.slack.Slack",
-            "/var/lib/flatpak/exports/bin/com.slack.Slack"
-        ));
-        assert!(!word_matches("", "/home/me/dev/"));
-        assert!(!word_matches("org.mozilla.firefox", "--"));
     }
 
     #[test]
@@ -3083,133 +2435,19 @@ mod tests {
         assert!(find_workspace_by_char(&workspaces, "dyn-", 'a').is_none());
     }
 
-    fn test_debouncer() -> Debouncer {
-        Debouncer::new(Duration::from_millis(500), Duration::from_secs(2))
-    }
-
     #[test]
-    fn debouncer_idle_is_never_due() {
-        let debouncer = test_debouncer();
-        assert!(!debouncer.due(Instant::now() + Duration::from_secs(60)));
-    }
-
-    #[test]
-    fn debouncer_fires_after_quiet_period_without_further_events() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        debouncer.on_event(t0);
-
-        assert!(!debouncer.due(t0 + Duration::from_millis(499)));
-        assert!(debouncer.due(t0 + Duration::from_millis(500)));
-    }
-
-    #[test]
-    fn debouncer_events_extend_the_quiet_period() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        debouncer.on_event(t0);
-        debouncer.on_event(t0 + Duration::from_millis(400));
-
-        assert!(!debouncer.due(t0 + Duration::from_millis(600)));
-        assert!(debouncer.due(t0 + Duration::from_millis(900)));
-    }
-
-    #[test]
-    fn debouncer_busy_stream_fires_at_max_wait() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        for i in 0..=20 {
-            debouncer.on_event(t0 + Duration::from_millis(i * 100));
-        }
-
-        assert!(debouncer.due(t0 + Duration::from_millis(2000)));
-    }
-
-    #[test]
-    fn debouncer_clear_resets_pending() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        debouncer.on_event(t0);
-        debouncer.clear();
-
-        assert!(!debouncer.due(t0 + Duration::from_secs(10)));
-    }
-
-    #[test]
-    fn debouncer_fires_at_recheck_without_events() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        debouncer.recheck_at(Some(t0 + SPAWN_GRACE));
-
-        assert!(!debouncer.due(t0 + SPAWN_GRACE.saturating_sub(Duration::from_millis(100))));
-        assert!(debouncer.due(t0 + SPAWN_GRACE));
-    }
-
-    #[test]
-    fn debouncer_clear_drops_recheck() {
-        let mut debouncer = test_debouncer();
-        let t0 = Instant::now();
-        debouncer.recheck_at(Some(t0 + SPAWN_GRACE));
-        debouncer.clear();
-
-        assert!(!debouncer.due(t0 + SPAWN_GRACE));
-    }
-
-    /// A reader with a short timeout, and the end niri would write to.
-    fn event_stream_pair() -> (BufReader<UnixStream>, UnixStream) {
-        let (reader, writer) = UnixStream::pair().unwrap();
-        reader
-            .set_read_timeout(Some(Duration::from_millis(10)))
-            .unwrap();
-        (BufReader::new(reader), writer)
-    }
-
-    fn event_line(event: &Event) -> Vec<u8> {
-        let mut line = serde_json::to_vec(event).unwrap();
-        line.push(b'\n');
-        line
-    }
-
-    #[test]
-    fn read_event_keeps_a_line_split_mid_codepoint() {
-        let (mut reader, mut writer) = event_stream_pair();
-        let workspaces = vec![test_workspace(1, Some("dyn-a Caf\u{e9}"), true)];
-        let line = event_line(&Event::WorkspacesChanged {
-            workspaces: workspaces.clone(),
-        });
-        // Just after the lead byte of the two-byte 'é'.
-        let split = line.iter().position(|&b| b == 0xC3).unwrap() + 1;
-        let mut buf = Vec::new();
-
-        writer.write_all(&line[..split]).unwrap();
-        assert!(read_event(&mut reader, &mut buf).unwrap().is_none());
-
-        writer.write_all(&line[split..]).unwrap();
-        let event = read_event(&mut reader, &mut buf).unwrap();
-        assert!(
-            matches!(event, Some(Event::WorkspacesChanged { workspaces: got }) if got == workspaces)
-        );
-
-        drop(writer);
-        assert!(read_event(&mut reader, &mut buf).is_err());
-    }
-
-    #[test]
-    fn read_event_skips_unparseable_lines() {
-        let (mut reader, mut writer) = event_stream_pair();
-        writer.write_all(b"{\"NotAnEvent\":{}}\n").unwrap();
-        writer
-            .write_all(&event_line(&Event::WorkspaceActivated {
-                id: 1,
-                focused: true,
-            }))
-            .unwrap();
-        let mut buf = Vec::new();
-
-        assert!(read_event(&mut reader, &mut buf).unwrap().is_none());
-        assert!(matches!(
-            read_event(&mut reader, &mut buf).unwrap(),
-            Some(Event::WorkspaceActivated { id: 1, .. })
+    fn only_events_that_can_empty_a_workspace_prompt_cleanup() {
+        let cleanup = Cleanup(MockClient::new(vec![]));
+        let prompts = |event: &Event| {
+            let line = serde_json::to_vec(event).unwrap();
+            cleanup::Source::may_empty_a_workspace(&cleanup, &line)
+        };
+        assert!(prompts(&Event::WindowClosed { id: 1 }));
+        assert!(!prompts(&Event::WindowFocusChanged { id: None }));
+        // From a newer niri.
+        assert!(!cleanup::Source::may_empty_a_workspace(
+            &cleanup,
+            b"{\"NotAnEvent\":{}}\n"
         ));
     }
 }

@@ -15,6 +15,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 ### Changed
 
 - The template picker no longer lists templates bound to a key with `[workspace.KEY].template`. With none left to offer, a key creates an empty workspace at once. `switch KEY --template NAME` still takes every template.
+- When the daemon's `auto_delete_empty` cleanup cannot remove a workspace, it goes on with the others, tries that one again after a growing delay, and warns once instead of after every event.
 
 ### Fixed
 

@@ -3,7 +3,6 @@
 //! completion run in the background while the application is held.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use anyhow::Context as _;
 use gtk4::gio;
@@ -11,6 +10,7 @@ use gtk4::prelude::*;
 
 use crate::config::{self, ResolvedConfig, Select, Template, VariableType};
 use crate::niri;
+use crate::programs;
 use crate::state;
 
 /// Template context passed to on-create hooks.
@@ -157,7 +157,7 @@ fn find_template<'a>(config: &'a ResolvedConfig, name: &str) -> anyhow::Result<&
 /// `programs` are command strings; `{{name}}` placeholders are filled from
 /// `hook_info.variables`. A malformed command fails before anything is created.
 /// A new workspace with programs is spared from cleanup for
-/// [`niri::SPAWN_GRACE`].
+/// [`SPAWN_GRACE`](crate::cleanup::SPAWN_GRACE).
 ///
 /// `cwd` is the new workspace's local directory, which `cwd` prints back
 /// (see [`state`]); an existing workspace keeps the one it was created with.
@@ -189,7 +189,7 @@ pub fn switch_workspace(
         // It stays empty until a program maps a window, which the daemon's
         // cleanup would take for abandoned once the user switches away.
         if commands.iter().any(|command| !command.is_empty()) {
-            niri::spare_workspace(id, Instant::now() + niri::SPAWN_GRACE);
+            niri::SPARES.spare_starting(id);
         }
         if let Err(e) = state::remember(ch, ws_name, cwd) {
             eprintln!("warning: {e:#}");
@@ -208,7 +208,7 @@ fn run_create_hooks(config: &ResolvedConfig, ch: char, ws_name: &str, hook_info:
         hook_info.template_name.as_deref(),
         &hook_info.variables,
     );
-    niri::run_hooks(&hooks, &env);
+    programs::run_hooks(&hooks, &env, niri::spawn);
 }
 
 /// Delete the workspace for `ch`: ask its windows to close, then, on a
@@ -233,7 +233,7 @@ pub fn delete_workspace(
             // Before the hooks, so a workspace recreated meanwhile starts clean.
             state::forget(ch, &pending.name);
             let env = config::build_hook_env(&pending.name, ch, None, &HashMap::new());
-            niri::run_hooks(&on_delete, &env);
+            programs::run_hooks(&on_delete, &env, niri::spawn);
         }
         Ok(())
     };

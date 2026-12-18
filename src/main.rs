@@ -1,6 +1,9 @@
 mod actions;
+mod cleanup;
 mod config;
+mod events;
 mod niri;
+mod programs;
 mod state;
 #[cfg(test)]
 mod test_helpers;

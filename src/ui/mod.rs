@@ -336,7 +336,7 @@ fn follow_compositor(
         std::thread::Builder::new()
             .name("overlay-events".into())
             .spawn(move || {
-                niri::run_overlay_event_stream(&alive, |event| {
+                niri::run_overlay_event_stream(&alive, &mut |event| {
                     let _ = event_tx.send_blocking(event);
                 });
             })
@@ -378,7 +378,7 @@ fn follow_compositor(
                 // Previews stay on the overlay's output, so no preview moved focus here.
                 let origin = focused_workspace_id_from(&fresh_workspaces);
                 session.preview.rebase(origin);
-                niri::set_overlay_origin(origin);
+                niri::SPARES.set_overlay_origin(origin);
                 // The grid now shows that output, so Move Window acts on its window.
                 session
                     .origin_window
@@ -428,14 +428,14 @@ fn end_preview(session: &OverlaySession) {
 /// Spare the origin from cleanup while the window is open, and undo the
 /// hover preview when it closes without a selection.
 fn connect_session_close(window: &ApplicationWindow, session: &Rc<OverlaySession>) {
-    niri::set_overlay_origin(session.preview.origin.get());
+    niri::SPARES.set_overlay_origin(session.preview.origin.get());
     let session = session.clone();
     window.connect_close_request(move |_| {
         if !session.selection_made.get() {
             end_preview(&session);
         }
         // Here rather than on drop: a leaked session would keep the spare.
-        niri::set_overlay_origin(None);
+        niri::SPARES.set_overlay_origin(None);
         Propagation::Proceed
     });
 }
