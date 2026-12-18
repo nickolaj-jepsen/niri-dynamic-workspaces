@@ -89,9 +89,11 @@ CONFIG
 mkdir -p "$run/project dir"
 
 start() {
+    # Umbriel renders with GLES only, which without a GPU, as in CI, takes Mesa's software renderer.
     env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
         DBUS_SYSTEM_BUS_ADDRESS="unix:path=$run/no-system-bus" \
-        WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER=pixman \
+        ${NDW_E2E_EGL_VENDOR:+__EGL_VENDOR_LIBRARY_FILENAMES=$NDW_E2E_EGL_VENDOR} \
+        WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER_FORCE_SOFTWARE=1 \
         umbriel -c "$run/umbriel.toml" > "$run/compositor.log" 2>&1 & server=$!
     until_true test -S "$UMBRIEL_SOCKET"
 }
