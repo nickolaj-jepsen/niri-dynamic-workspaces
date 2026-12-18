@@ -472,6 +472,7 @@ window {
     --danger: #dc322f;
 
     --card-bg: #eee8d5;
+    --urgent-fg: #002b36;
 }
 ```
 
