@@ -15,9 +15,10 @@ mod umbriel;
 
 use std::cell::RefCell;
 use std::io::{self, IsTerminal, Write as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use clap::{Parser, Subcommand};
 use gio::{ApplicationCommandLine, ApplicationFlags, ApplicationHoldGuard};
@@ -227,7 +228,7 @@ fn report(cmdline: &ApplicationCommandLine, msg: &str) {
 }
 
 /// Exit status for a local invocation that failed, which GIO may not return.
-static LATE_EXIT_STATUS: AtomicI32 = AtomicI32::new(0);
+static LATE_EXIT_STATUS: AtomicU8 = AtomicU8::new(0);
 
 /// Report a failure, also from an async completion after the command-line handler returned.
 ///
@@ -237,7 +238,7 @@ static LATE_EXIT_STATUS: AtomicI32 = AtomicI32::new(0);
 /// drops it when the application is still held, so `main` exits with it instead.
 fn fail(cmdline: &ApplicationCommandLine, msg: &str) {
     report(cmdline, msg);
-    cmdline.set_exit_status(1);
+    cmdline.set_exit_code(glib::ExitCode::FAILURE);
     if !cmdline.is_remote() {
         LATE_EXIT_STATUS.store(1, Ordering::Relaxed);
     }
@@ -255,11 +256,11 @@ fn has_terminal() -> bool {
 
 /// Add [`NO_TERMINAL`] to this call's options if it applies, and have GIO go
 /// on to the command line.
-fn tell_no_terminal(options: &glib::VariantDict) -> i32 {
+fn tell_no_terminal(options: &glib::VariantDict) -> ControlFlow<glib::ExitCode> {
     if !has_terminal() {
         options.insert(NO_TERMINAL, true);
     }
-    -1
+    ControlFlow::Continue(())
 }
 
 /// Show the failure of a direct action as a notification when its caller has
@@ -291,7 +292,7 @@ fn notify_before_start(command: Option<&Command>, error: &anyhow::Error) {
 ///
 /// Needs no display or bus, so it can run in a build sandbox. Programs are
 /// only looked for in a compositor's session: a sandbox has none of them.
-fn check_config(path: Option<&Path>, report: impl Fn(&str), out: impl Fn(&str)) -> i32 {
+fn check_config(path: Option<&Path>, report: impl Fn(&str), out: impl Fn(&str)) -> u8 {
     let cfg = config::load_config(path);
     for d in &cfg.diagnostics {
         report(&d.to_string());
@@ -346,7 +347,7 @@ fn run_rename(
     target: backend::WorkspaceSelector,
     title: Option<&str>,
     report: impl Fn(&str),
-) -> i32 {
+) -> u8 {
     let cfg = config::load_config(path);
     for d in &cfg.diagnostics {
         report(&d.to_string());
@@ -388,7 +389,7 @@ fn run_rename(
 ///
 /// IPC and the state file only, so it runs before GTK starts: it opens no
 /// overlay and does not change focus.
-fn run_cwd(path: Option<&Path>, key: Option<char>) -> i32 {
+fn run_cwd(path: Option<&Path>, key: Option<char>) -> u8 {
     let cfg = config::load_config(path);
     // An error, not a `None`, so the caller's fallback runs for both.
     let result = backend::workspace_cwd(&cfg.workspace_prefix, key).and_then(|cwd| {
@@ -407,7 +408,7 @@ fn run_cwd(path: Option<&Path>, key: Option<char>) -> i32 {
 }
 
 /// Run `list`. Like [`run_cwd`] it only reads, before GTK starts.
-fn run_list(path: Option<&Path>, json: bool) -> i32 {
+fn run_list(path: Option<&Path>, json: bool) -> u8 {
     let cfg = config::load_config(path);
     let printed = list::render(backend::current(), &cfg, json)
         .and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
@@ -592,7 +593,7 @@ fn handle_overlay(
 }
 
 /// Run the commands that use IPC only and need no GTK; `None` for the others.
-fn run_ipc_only(cli: &Cli) -> Option<i32> {
+fn run_ipc_only(cli: &Cli) -> Option<u8> {
     let config = cli.config.as_deref();
     match cli.command {
         Some(Command::Rename { target, ref title }) => {
@@ -652,7 +653,7 @@ fn main() -> glib::ExitCode {
                 } else {
                     cmdline.print_literal(&text);
                 }
-                return e.exit_code();
+                return u8::try_from(e.exit_code()).map_or(glib::ExitCode::FAILURE, Into::into);
             }
         };
         cli.config = cli
@@ -661,23 +662,25 @@ fn main() -> glib::ExitCode {
 
         let (mode, key) = match cli.command {
             // main() runs these before GTK starts; only here for exhaustiveness.
-            Some(Command::Cwd { key }) => return run_cwd(cli.config.as_deref(), key),
-            Some(Command::List { json }) => return run_list(cli.config.as_deref(), json),
+            Some(Command::Cwd { key }) => return run_cwd(cli.config.as_deref(), key).into(),
+            Some(Command::List { json }) => return run_list(cli.config.as_deref(), json).into(),
             Some(Command::Check) => {
                 return check_config(
                     cli.config.as_deref(),
                     |msg| report(cmdline, msg),
                     |msg| cmdline.print_literal(&format!("{msg}\n")),
-                );
+                )
+                .into();
             }
             Some(Command::Rename { target, ref title }) => {
                 return run_rename(cli.config.as_deref(), target, title.as_deref(), |msg| {
                     report(cmdline, msg);
-                });
+                })
+                .into();
             }
             Some(Command::Daemon) => {
                 if hold_guard.borrow().is_some() {
-                    return 0;
+                    return glib::ExitCode::SUCCESS;
                 }
                 // Always spawn: the source re-reads the config on change, so
                 // auto_delete_empty and on_delete change without a daemon
@@ -688,7 +691,7 @@ fn main() -> glib::ExitCode {
                     .spawn(move || backend::current().run_cleanup(&mut cleanup_source))
                     .ok();
                 *hold_guard.borrow_mut() = Some(app.hold());
-                return 0;
+                return glib::ExitCode::SUCCESS;
             }
             None => (ui::Mode::Normal, None),
             Some(Command::Switch { key, .. }) => (ui::Mode::Normal, key),
@@ -698,17 +701,17 @@ fn main() -> glib::ExitCode {
         if let Some(ch) = key {
             let options = DirectOptions::of(cli.command.as_ref());
             return match handle_direct_action(app, cmdline, &cli, mode, ch, &options) {
-                Ok(()) => 0,
+                Ok(()) => glib::ExitCode::SUCCESS,
                 Err(e) => {
                     fail(cmdline, &format!("error: {e:#}"));
                     notify_unattended(app, cmdline, mode, &e);
-                    1
+                    glib::ExitCode::FAILURE
                 }
             };
         }
 
         handle_overlay(app, cmdline, &cli, mode);
-        0
+        glib::ExitCode::SUCCESS
     });
 
     let status = app.run();
@@ -879,7 +882,7 @@ mod tests {
     }
 
     /// Run `check_config` on `path`: its status, and what it reported and printed.
-    fn run_check(path: &Path) -> (i32, Vec<String>, Vec<String>) {
+    fn run_check(path: &Path) -> (u8, Vec<String>, Vec<String>) {
         let (reported, printed) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let status = check_config(
             Some(path),
@@ -1040,7 +1043,7 @@ programs = ["typo"]
             .build();
         assert!(!cmdline.is_remote());
         fail(&cmdline, "error: late");
-        assert_eq!(cmdline.exit_status(), 1);
+        assert_eq!(cmdline.exit_code(), glib::ExitCode::FAILURE);
         assert_eq!(LATE_EXIT_STATUS.load(Ordering::Relaxed), 1);
     }
 }

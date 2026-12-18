@@ -67,7 +67,7 @@ binds never reach niri; add the ones from [Keybinds](#keybinds) yourself.
 
 ### Cargo
 
-Requires GTK 4.16 and GLib 2.80 or newer (the stylesheet uses CSS custom properties and `color-mix()`), gtk4-layer-shell, and pkg-config development headers.
+Requires GTK 4.16 and GLib 2.80 or newer (the stylesheet uses CSS custom properties and `color-mix()`), gtk4-layer-shell, pkg-config development headers, and Rust 1.93 or newer.
 
 ```bash
 cargo install --locked niri-dynamic-workspaces

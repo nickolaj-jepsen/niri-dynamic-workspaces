@@ -24,6 +24,7 @@ Releases before 0.12.0 are listed on [GitHub Releases](https://github.com/nickol
 
 ### Changed
 
+- Building from source needs Rust 1.93 or newer.
 - The template picker no longer lists templates bound to a key with `[workspace.KEY].template`. With none left to offer, a key creates an empty workspace at once. `switch KEY --template NAME` still takes every template.
 - Secondary text in the overlay (hints, inactive mode tabs, card names, template programs, placeholders) is dimmed less, and names on focused, urgent and to-be-deleted cards not at all, so it reads at a contrast of 3:1 or more in every built-in palette. `solarized-light` gets darker text on urgent cards for this.
 - Hints, mode tabs, the template picker and the variable form keep a font size of at least 11 px on small monitors.
