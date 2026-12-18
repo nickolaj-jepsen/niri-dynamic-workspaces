@@ -643,7 +643,7 @@ pub(super) fn build_static_workspace_row(
 pub(super) mod tests {
     use super::*;
     use crate::backend::test_helpers::{test_window, test_workspace};
-    use crate::config::{ALL_LAYOUTS, LAYOUT_QWERTY};
+    use crate::config::ALL_LAYOUTS;
 
     // --- Keyboard layout coverage ---
 
@@ -716,27 +716,7 @@ pub(super) mod tests {
     // --- build_dyn_workspace_infos helpers & tests ---
 
     pub(in crate::ui) fn default_test_config() -> ResolvedConfig {
-        ResolvedConfig {
-            workspace_prefix: "dyn-".to_string(),
-            close_keybinds: Vec::new(),
-            default_programs: Vec::new(),
-            workspace_programs: HashMap::new(),
-            workspace_names: HashMap::new(),
-            workspace_templates: HashMap::new(),
-            static_workspaces: HashMap::new(),
-            scratchpads: HashMap::new(),
-            auto_delete_empty: true,
-            hover_preview: true,
-            hide_empty_static: false,
-            inhibit_compositor_shortcuts: true,
-            confirm_delete: true,
-            alt_variants: false,
-            layout: &LAYOUT_QWERTY,
-            theme: crate::config::Theme::default(),
-            templates: Vec::new(),
-            hooks: crate::config::HookConfig::default(),
-            diagnostics: Vec::new(),
-        }
+        crate::config::resolve_toml("").0
     }
 
     /// A template without a hotkey, title or variables.
