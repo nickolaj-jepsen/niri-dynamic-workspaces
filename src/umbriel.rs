@@ -835,6 +835,47 @@ impl Client {
         }
     }
 
+    /// Whether `ws` is nobody's: neither kept by a rule nor declared in the
+    /// user's own config, which `persistent = false` there makes look alike.
+    /// A workspace deleted while its program was starting comes back this way
+    /// once the window opens.
+    fn is_orphan(&self, ws: &NativeWorkspace) -> anyhow::Result<bool> {
+        Ok(ws.named && !ws.persistent && !self.active_rules()?.declares(&ws.name))
+    }
+
+    /// Give `ws`, one of the `live` workspaces, a rule again when it is an
+    /// orphan. Returns whether it did.
+    fn adopt(
+        &self,
+        include: &Opened<'_>,
+        live: &[NativeWorkspace],
+        ws: &NativeWorkspace,
+        title: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let name = &ws.name;
+        if include.rules.contains_key(name) || !self.is_orphan(ws)? {
+            return Ok(false);
+        }
+        let mut rules = include.rules.clone();
+        reconcile(&mut rules, live);
+        let rule = Managed {
+            output: ws.output.clone(),
+            title,
+            cwd: None,
+        };
+        rules.insert(name.clone(), rule);
+        self.apply(include, &rules, || {
+            self.wait_for(|| Ok(find_named(&self.workspaces()?, name)?.filter(|w| w.persistent)))
+                .map_err(|_| {
+                    let reason = self
+                        .unapplied(include.path, name, true)
+                        .unwrap_or_else(|| "it ignores the rule".to_owned());
+                    anyhow::anyhow!("Umbriel did not keep '{name}': {reason}")
+                })
+        })?;
+        Ok(true)
+    }
+
     fn create_or_find(
         &self,
         prefix: &str,
@@ -844,16 +885,21 @@ impl Client {
         focus: bool,
     ) -> anyhow::Result<(NativeWorkspace, bool)> {
         let name = workspace_name(prefix, ch);
-        let snapshot = self.workspaces()?;
-        if let Some(ws) = find_named(&snapshot, &name)? {
-            if focus {
-                self.workspace_action("workspace-switch", &ws)?;
+        if let Some(ws) = find_named(&self.workspaces()?, &name)? {
+            if !self.is_orphan(&ws)? {
+                if focus {
+                    self.workspace_action("workspace-switch", &ws)?;
+                }
+                return Ok((ws, false));
             }
-            return Ok((ws, false));
         }
         let include = self.open()?;
         let snapshot = self.workspaces()?;
         if let Some(ws) = find_named(&snapshot, &name)? {
+            // It can be used without a rule too.
+            if let Err(e) = self.adopt(&include, &snapshot, &ws, None) {
+                eprintln!("warning: {e:#}");
+            }
             if focus {
                 self.workspace_action("workspace-switch", &ws)?;
             }
@@ -965,7 +1011,8 @@ impl Client {
     }
 
     /// Drop the rule of the workspace for `ch`, which must be empty, and wait
-    /// for Umbriel to remove it. Returns `false` when it has no rule (any more).
+    /// for Umbriel to remove it. Returns `false` when it has no rule (any more):
+    /// an orphan is removed too, but was reported when it lost its rule.
     ///
     /// Umbriel keeps a workspace that loses its rule while it has windows, so
     /// emptiness is checked under the include's lock. So is what cleanup
@@ -975,17 +1022,32 @@ impl Client {
         let include = self.open()?;
         let name = workspace_name(prefix, ch);
         let mut rules = include.rules.clone();
-        if rules.remove(&name).is_none() {
-            return Ok(false);
-        }
+        let had_rule = rules.remove(&name).is_some();
         let workspaces = self.workspaces()?;
         reconcile(&mut rules, &workspaces);
-        if let Some(ws) = find_named(&workspaces, &name)? {
-            if listed.is_some_and(|listed| ws.active || self.handle(&ws) != listed.id) {
+        let ws = find_named(&workspaces, &name)?;
+        if let Some(ws) = &ws {
+            if listed.is_some_and(|listed| ws.active || self.handle(ws) != listed.id) {
                 return Ok(false);
             }
-            let open = self.windows_on(&ws)?.len();
+            if !had_rule && !self.is_orphan(ws)? {
+                return Ok(false);
+            }
+            let open = self.windows_on(ws)?.len();
             ensure!(open == 0, "'{name}' has {open} window(s); it stays");
+        }
+        let gone = || {
+            self.wait_for(|| {
+                let ws = find_named(&self.workspaces()?, &name)?;
+                Ok(ws.is_none().then_some(()))
+            })
+        };
+        if !had_rule {
+            if ws.is_some() {
+                self.leave(|undeclared| undeclared == name)?;
+                gone().with_context(|| format!("Umbriel did not remove '{name}'"))?;
+            }
+            return Ok(false);
         }
         self.apply(&include, &rules, || {
             // Left only once the rule is gone, so a failed delete moves nobody.
@@ -998,13 +1060,7 @@ impl Client {
                 Some(_) => Ok(()),
                 None => self.leave(|undeclared| undeclared == name),
             })
-            .and_then(|()| {
-                self.wait_for(|| {
-                    Ok(find_named(&self.workspaces()?, &name)?
-                        .is_none()
-                        .then_some(()))
-                })
-            })
+            .and_then(|()| gone())
             .map_err(|_| {
                 let reason = self
                     .unapplied(include.path, &name, false)
@@ -1204,19 +1260,21 @@ impl Backend for Client {
         else {
             bail!("not an app-owned dynamic workspace");
         };
-        ensure!(
-            find_named(&workspaces, &name)?.is_some(),
-            "workspace '{name}' not found"
-        );
+        let ws = find_named(&workspaces, &name)?
+            .with_context(|| format!("workspace '{name}' not found"))?;
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.adopt(&include, &workspaces, &ws, title.clone())? {
+            return Ok(ch);
+        }
         let mut rules = include.rules.clone();
         reconcile(&mut rules, &workspaces);
         rules
             .get_mut(&name)
             .context("workspace is not app-owned")?
-            .title = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .title = title;
         // The rules still describe what is there, so Umbriel changes nothing.
         replace(include.path, &render(&include.session, &rules)?)?;
         Ok(ch)
@@ -1337,9 +1395,11 @@ impl Backend for Client {
         let ws = find_named(&self.workspaces()?, &name)?
             .with_context(|| format!("workspace '{name}' not found"))?;
         let rules = self.rules()?;
-        let rule = rules.get(&name).with_context(|| {
-            format!("workspace '{name}' is not app-owned; remove it from your Umbriel config")
-        })?;
+        let rule = rules.get(&name);
+        ensure!(
+            rule.is_some() || self.is_orphan(&ws)?,
+            "workspace '{name}' is not app-owned; remove it from your Umbriel config"
+        );
         for window in self.windows_on(&ws)? {
             // One that closed by itself meanwhile is unknown by now. Whatever
             // is left open, `finish_delete` waits for and reports.
@@ -1349,7 +1409,7 @@ impl Backend for Client {
             .spare_closing(self.handle(&ws), self.timing.close);
         Ok(PendingDelete {
             id: self.handle(&ws),
-            name: workspace_name_with_title(prefix, ch, rule.title.as_deref()),
+            name: workspace_name_with_title(prefix, ch, rule.and_then(|r| r.title.as_deref())),
         })
     }
 
@@ -1495,6 +1555,8 @@ mod tests {
         focused_output: String,
         /// The rules the last reload applied.
         rules: Vec<(String, String)>,
+        /// Names declared in the user's own config.
+        own_rules: Vec<String>,
         next: u32,
         spawned: Vec<String>,
         /// The configured scratchpads: whether each is shown, and its windows.
@@ -1529,6 +1591,7 @@ mod tests {
                 unattached: Vec::new(),
                 focused_output: "OUT-1".into(),
                 rules: Vec::new(),
+                own_rules: Vec::new(),
                 next: 0,
                 spawned: Vec::new(),
                 scratchpads: BTreeMap::new(),
@@ -1824,6 +1887,7 @@ mod tests {
             } else if !self.stubborn.contains(window) {
                 ws.windows.retain(|id| id != window);
             }
+            self.prune();
             Ok(())
         }
 
@@ -1968,6 +2032,7 @@ mod tests {
                         .rules
                         .iter()
                         .map(|(name, output)| json!({"name": name, "home_output": output}))
+                        .chain(world.own_rules.iter().map(|name| json!({"name": name})))
                         .collect();
                     ensure!(
                         !value.is_empty() || world.overridden,
@@ -2507,6 +2572,104 @@ mod tests {
         assert_eq!(world.focused().name, "dyn-a");
         assert_eq!(world.focused().output, "OUT-2");
         assert_eq!(world.spawned, ["exec 'true'", "exec 'kitty'"]);
+    }
+
+    /// dyn-a deleted before its program opened `late`, which brought it back
+    /// without a rule; dyn-b has the focus.
+    fn orphaned(label: &str) -> (Client, Arc<Fake>, PathBuf, String) {
+        let (client, fake, include) = session(label);
+        switch(&client, "dyn-a Project", &[argv("late")]).unwrap();
+        fake.world()
+            .workspaces
+            .iter_mut()
+            .find(|w| w.name == "dyn-a")
+            .unwrap()
+            .reserved = true;
+        assert!(delete(&client, 'a').unwrap());
+        switch(&client, "dyn-b", &[]).unwrap();
+        let window = fake.world().open_app("dyn-a", "late");
+        let mut world = fake.world();
+        let ws = world.workspaces.iter_mut().find(|w| w.name == "dyn-a");
+        ws.unwrap().reserved = false;
+        drop(world);
+        assert!(!rules_in(&include).contains_key("dyn-a"));
+        (client, fake, include, window)
+    }
+
+    #[test]
+    fn a_workspace_a_late_window_brought_back_can_be_deleted() {
+        for focused in [false, true] {
+            let (client, fake, include, _) = orphaned("late-delete");
+            if focused {
+                let id = fake.world().named("dyn-a").unwrap().id.clone();
+                fake.world().focus(&id);
+            }
+            // Its hooks ran when it was deleted the first time.
+            assert!(!delete(&client, 'a').unwrap());
+            assert!(fake.world().named("dyn-a").is_none());
+            assert_eq!(fake.world().focused().name, "dyn-b");
+            assert_eq!(rules_in(&include).keys().collect::<Vec<_>>(), ["dyn-b"]);
+        }
+    }
+
+    #[test]
+    fn a_late_window_that_stays_open_keeps_its_workspace() {
+        let (client, fake, _, window) = orphaned("late-stubborn");
+        fake.world().stubborn.insert(window);
+        let error = delete(&client, 'a').unwrap_err();
+        assert!(format!("{error:#}").contains("did not close"), "{error:#}");
+        assert!(fake.world().named("dyn-a").is_some());
+    }
+
+    #[test]
+    fn a_workspace_a_late_window_brought_back_gets_a_rule_again() {
+        let (client, fake, include, window) = orphaned("late-switch");
+        assert!(!switch(&client, "dyn-a", &[argv("late")]).unwrap());
+        assert_eq!(fake.world().focused().name, "dyn-a");
+        assert_eq!(fake.world().named("dyn-a").unwrap().windows, [window]);
+        assert!(fake.world().named("dyn-a").unwrap().persistent);
+        assert_eq!(fake.world().spawned.len(), 1, "the program is not started");
+        assert!(rules_in(&include).contains_key("dyn-a"));
+        assert!(delete(&client, 'a').unwrap());
+
+        let (client, fake, include, _) = orphaned("late-rename");
+        client
+            .retitle_workspace("dyn-", WorkspaceSelector::Key('a'), Some("Back"))
+            .unwrap();
+        assert!(fake.world().named("dyn-a").unwrap().persistent);
+        assert_eq!(fake.world().focused().name, "dyn-b");
+        assert_eq!(rules_in(&include)["dyn-a"].title.as_deref(), Some("Back"));
+    }
+
+    #[test]
+    fn switching_works_when_a_rule_cannot_be_given_back() {
+        let (client, fake, include, _) = orphaned("late-unregistered");
+        fake.world().registered = false;
+        assert!(!switch(&client, "dyn-a", &[]).unwrap());
+        assert_eq!(fake.world().focused().name, "dyn-a");
+        assert!(!rules_in(&include).contains_key("dyn-a"));
+    }
+
+    #[test]
+    fn a_workspace_the_user_declared_as_not_persistent_is_theirs() {
+        let (client, fake, include) = session("own-ephemeral");
+        fake.world().add(Some("dyn-s"), "OUT-1", false);
+        {
+            let mut world = fake.world();
+            world.own_rules.push("dyn-s".into());
+            let ws = world.workspaces.iter_mut().find(|w| w.name == "dyn-s");
+            ws.unwrap().persistent = false;
+            world.open_window("dyn-s");
+        }
+        let error = client.begin_delete("dyn-", 's').unwrap_err();
+        assert!(format!("{error:#}").contains("not app-owned"), "{error:#}");
+        let error = client
+            .retitle_workspace("dyn-", WorkspaceSelector::Key('s'), Some("x"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not app-owned"), "{error:#}");
+        assert!(!switch(&client, "dyn-s", &[]).unwrap());
+        assert_eq!(fake.world().focused().windows.len(), 1);
+        assert!(rules_in(&include).is_empty());
     }
 
     #[test]

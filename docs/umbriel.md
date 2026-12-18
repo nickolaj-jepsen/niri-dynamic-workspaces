@@ -82,6 +82,10 @@ without workspace titles.
   workspace you are on returns to the previous one on that output. The daemon's
   `auto_delete_empty` cleanup likewise leaves workspaces declared in your own
   Umbriel config alone.
+- Deleting a workspace while a program is still starting does not stop the
+  program. Its window brings the workspace back, without its title and directory.
+  It is app-owned all the same: you can switch to, rename or delete it. Deleting
+  it runs no `on_delete` hooks again, unless you switched to or renamed it first.
 - Programs use Umbriel's `spawn` action, whose launch activation token opens a
   program's first window on the new workspace even after you switch away. A
   program that hands over to a running instance can lose the token; its window

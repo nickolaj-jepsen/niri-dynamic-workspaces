@@ -183,6 +183,8 @@ umbriel_scenarios=(
     move_to_a_key_lingering_elsewhere
     delete_elsewhere_pulls_nothing
     cleanup_keeps_a_workspace_shown_meanwhile
+    late_window_leaves_a_usable_workspace
+    own_workspaces_are_not_deletable
     empty_scratchpad_opens_over_a_window
     scratchpad_key_undoes_the_preview
     daemon_starts_without_an_output
@@ -270,6 +272,45 @@ scenario_cleanup_keeps_a_workspace_shown_meanwhile() {
     # Closing it is not enough: the daemon's subshell has a copy.
     umbriel msg workspace-switch dyn-a && flock -u 9 && exec 9>&- || return 1
     within 15 gone b && wm_has a && focused_key_is a && within 5 hooks_got deleted dyn-b
+}
+
+# late_window <key>: delete its workspace before its slow program opens a window there.
+late_window() {
+    wm_app switch "$1" && wm_app delete "$1" && gone "$1" && wm_app switch a && within 10 apps_are "$1" late
+}
+scenario_late_window_leaves_a_usable_workspace() {
+    configure <<'CONFIG' && wm_app switch a && wm_window kept || return 1
+[workspace.l]
+programs = ["sh -c 'sleep 2; exec foot --app-id late sleep 60'"]
+CONFIG
+    late_window l && wm_app delete l && within 5 gone l || return 1
+    focused_key_is a && apps_are a kept || return 1
+    # From the workspace itself, which Umbriel keeps while it is shown.
+    late_window l && umbriel msg workspace-switch dyn-l && wm_app delete l || return 1
+    within 5 gone l && focused_key_is a || return 1
+    # Renamed or switched to, it belongs to the app again and outlives its window.
+    late_window l && wm_app rename l Back && [[ $(wm_apps_on l) == late ]] || return 1
+    workspaces 'any(.[]; .name == "dyn-l" and .persistent)' && wm_app delete l || return 1
+    late_window l && wm_app switch l && within 5 focused_app_is late || return 1
+    workspaces 'any(.[]; .name == "dyn-l" and .persistent)' && wm_app delete l && within 5 gone l || return 1
+    # Once per deleted workspace, not again for what the window brought back.
+    hooks_got deleted dyn-l dyn-l dyn-l 'dyn-l Back' dyn-l dyn-l
+}
+
+scenario_own_workspaces_are_not_deletable() {
+    local key
+    {
+        cat "$run/umbriel.toml"
+        printf '[[workspace]]\nname = "%s"\n' dyn-x dyn-y
+        echo 'persistent = false'
+    } >"$run/own.toml"
+    umbriel config-replace "$run/own.toml" || return 1
+    configure </dev/null && umbriel msg workspace-switch dyn-x && wm_window one || return 1
+    umbriel msg workspace-switch dyn-y && wm_window two || return 1
+    for key in x y; do
+        ! wm_app delete "$key" && ! wm_app rename "$key" Mine && wm_app switch "$key" || return 1
+    done
+    apps_are x one && apps_are y two && [[ ! -s $include ]]
 }
 
 scenario_empty_scratchpad_opens_over_a_window() {
