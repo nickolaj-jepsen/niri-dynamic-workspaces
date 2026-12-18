@@ -690,7 +690,12 @@ fn fetch_grid(
         None => backend::current().list_workspaces()?,
     };
     let windows = backend::current().list_windows()?;
-    Ok(GridModel::new(&workspaces, &windows, config))
+    let scratchpads = if config.scratchpads.is_empty() {
+        Vec::new()
+    } else {
+        backend::current().list_scratchpads()?
+    };
+    Ok(GridModel::new(&workspaces, &windows, &scratchpads, config))
 }
 
 /// Build (or rebuild) the overlay content for `mode` inside an existing window.
@@ -733,7 +738,7 @@ fn populate_overlay(
 
     let (grid, fetch_error) = match grid.map_or_else(|| fetch_grid(config, None), Ok) {
         Ok(grid) => (grid, None),
-        Err(e) => (GridModel::new(&[], &[], config), Some(e)),
+        Err(e) => (GridModel::new(&[], &[], &[], config), Some(e)),
     };
 
     // An armed delete survives refreshes while its target still has windows.
@@ -850,10 +855,32 @@ fn finish(ctx: &ActionContext) {
     ctx.window.close();
 }
 
+/// Act on the scratchpad `name` in the context's mode.
+fn act_on_scratchpad(name: &str, ctx: &ActionContext) {
+    let backend = backend::current();
+    let result = match ctx.mode {
+        Mode::Normal => backend.toggle_scratchpad(name),
+        Mode::MoveWindow => window_to_move(ctx)
+            .and_then(|window| backend.move_window_to_scratchpad(name, Some(window))),
+        Mode::Delete => Err(anyhow::anyhow!(
+            "'{name}' is a scratchpad and cannot be deleted"
+        )),
+    };
+    match result {
+        Ok(()) => finish(ctx),
+        Err(e) => show_error(ctx, &format!("Failed: {e:#}")),
+    }
+}
+
 /// Act on key `ch` in the context's mode; `variant` says whether Alt was held.
 fn dispatch_action(ch: char, ctx: &ActionContext, variant: KeyVariant) {
     let config = &ctx.session.config;
     let follow = variant == KeyVariant::Plain;
+
+    if let Some(pad) = config.scratchpads.get(&ch) {
+        act_on_scratchpad(pad, ctx);
+        return;
+    }
 
     // Statically mapped key: act on the pinned workspace directly.
     if let Some(target) = config.static_workspaces.get(&ch) {

@@ -147,6 +147,9 @@ programs = ["slack", "discord"]
 [workspace.q]
 static = "01"                          # pin an existing niri workspace to this key
 name = "Main"                          # optional display name shown on the key
+
+[workspace.t]
+scratchpad = "terminal"                # Umbriel only: toggle this scratchpad
 ```
 
 #### Program windows
@@ -184,6 +187,18 @@ their key instead of in the row above the keyboard.
   ignored with a warning
 - A name made of digits can be written as a number (`static = 1`); quote one
   with a leading zero (`static = "01"`)
+
+#### Scratchpads
+
+On Umbriel, `scratchpad = "<name>"` maps a key to a `[[scratchpad]]` from your
+Umbriel config, like a `scratchpad-toggle <name>` keybind does. Switch mode
+shows the scratchpad over the current workspace, launching its
+`spawn_when_empty` command when it is empty, or hides it. Move-window mode puts
+the focused window into it.
+
+- The card shows `name`, or else the scratchpad's own name; it is outlined while the scratchpad is visible and dimmed while it is empty
+- A scratchpad can't be deleted from here, and `programs` and `template` have no effect on its key and produce a warning
+- A name Umbriel doesn't know, or any on niri, which has no scratchpads, leaves the key disabled
 
 #### Templates
 

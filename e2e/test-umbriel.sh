@@ -53,6 +53,9 @@ xwayland = false
 show_cheatsheet = false
 [animation]
 enabled = false
+[[scratchpad]]
+name = "ndw-pad"
+spawn_when_empty = "foot --app-id ndw-pad sleep 120"
 [include.optional]
 files = ["baseline.toml", "$XDG_RUNTIME_DIR/niri-dynamic-workspaces/umbriel.toml"]
 CONFIG
@@ -75,6 +78,13 @@ programs = [
     "sh -c 'sleep .7; exec foot --app-id ndw-first sleep 120'",
     "foot --app-id ndw-second sleep 120",
 ]
+CONFIG
+cat > "$run/pads.toml" <<'CONFIG'
+[workspace.t]
+scratchpad = "ndw-pad"
+
+[workspace.x]
+scratchpad = "missing"
 CONFIG
 mkdir -p "$run/project dir"
 
@@ -104,6 +114,9 @@ daemon_serving() {
     dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
         org.freedesktop.DBus.ListNames | grep -q '\.Umbriel'
 }
+pads() { "$app" -c "$run/pads.toml" "$@"; }
+pad_shown() { windows --argjson shown "$1" 'any(.[]; .app_id == "ndw-pad" and .scratchpad == "ndw-pad" and .visible == $shown)'; }
+pad_has_keyboard() { umbriel focused-window --json | jq -e '.app_id == "ndw-pad"'; }
 layer_focused() {
     umbriel layers --json | jq -e 'any(.[]; .namespace == "niri-dynamic-workspaces" and .focused)' >/dev/null
 }
@@ -174,6 +187,31 @@ wtype -s 100 c -s 100
 until_true process_exited "$overlay"
 wait "$overlay"
 workspaces 'any(.[]; .name == "dyn-c" and .focused)'
+
+# A scratchpad key toggles Umbriel's own scratchpad over the workspace: from the
+# overlay, where it ends up with the keyboard, and directly.
+pads switch > "$run/overlay.log" 2>&1 & overlay=$!
+until_true layer_focused
+wtype -s 100 t -s 100
+until_true process_exited "$overlay"
+wait "$overlay"
+until_true pad_shown true
+until_true pad_has_keyboard
+pads switch t
+until_true pad_shown false
+pads switch > "$run/overlay.log" 2>&1 & overlay=$!
+until_true layer_focused
+wtype -s 100 t -s 100
+until_true process_exited "$overlay"
+wait "$overlay"
+until_true pad_shown true
+until_true pad_has_keyboard
+pads switch t
+until_true pad_shown false
+workspaces 'any(.[]; .name == "dyn-c" and .focused)'
+if pads switch x 2> "$run/pads.err"; then echo "An unknown scratchpad must fail" >&2; exit 1; fi
+grep -q 'known: ndw-pad' "$run/pads.err"
+if pads delete t 2>/dev/null; then echo "A scratchpad must not be deletable" >&2; exit 1; fi
 ndw delete c
 ndw delete e
 

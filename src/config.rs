@@ -75,6 +75,7 @@ struct WorkspaceEntry {
     programs: Vec<String>,
     #[serde(rename = "static", deserialize_with = "string_or_integer")]
     static_workspace: Option<String>,
+    scratchpad: Option<String>,
     template: Option<String>,
 }
 
@@ -177,6 +178,8 @@ pub struct ResolvedConfig {
     pub workspace_templates: HashMap<char, String>,
     /// Keys pinned to existing (non-dynamic) niri workspaces by name.
     pub static_workspaces: HashMap<char, String>,
+    /// Keys that toggle the compositor scratchpad of this name.
+    pub scratchpads: HashMap<char, String>,
     pub auto_delete_empty: bool,
     pub hover_preview: bool,
     /// Hide windowless workspaces from the static row (focused/urgent stay).
@@ -665,6 +668,7 @@ impl Config {
         let mut workspace_programs = HashMap::new();
         let mut workspace_names = HashMap::new();
         let mut static_workspaces = HashMap::new();
+        let mut scratchpads = HashMap::new();
         // Checked once the templates are resolved: (key, table name, template).
         let mut bindings: Vec<(char, String, String)> = Vec::new();
         for (key, entry) in self.workspace {
@@ -702,7 +706,37 @@ impl Config {
                             "[workspace.{key}]: 'template' is ignored for static workspaces"
                         ));
                     }
+                    if entry.scratchpad.is_some() {
+                        warnings.push(format!(
+                            "[workspace.{key}]: 'scratchpad' is ignored for static workspaces"
+                        ));
+                    }
                     static_workspaces.insert(ch, target);
+                    if let Some(name) = entry.name.filter(|n| !n.is_empty()) {
+                        workspace_names.insert(ch, name);
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            match entry.scratchpad {
+                Some(pad) if pad.is_empty() => {
+                    warnings.push(format!(
+                        "[workspace.{key}]: 'scratchpad' is empty, ignoring"
+                    ));
+                }
+                Some(pad) => {
+                    for (field, set) in [
+                        ("programs", !entry.programs.is_empty()),
+                        ("template", entry.template.is_some()),
+                    ] {
+                        if set {
+                            warnings.push(format!(
+                                "[workspace.{key}]: '{field}' is ignored for a scratchpad key"
+                            ));
+                        }
+                    }
+                    scratchpads.insert(ch, pad);
                     if let Some(name) = entry.name.filter(|n| !n.is_empty()) {
                         workspace_names.insert(ch, name);
                     }
@@ -950,6 +984,7 @@ impl Config {
             workspace_names,
             workspace_templates,
             static_workspaces,
+            scratchpads,
             auto_delete_empty: self.general.auto_delete_empty,
             hover_preview: self.general.hover_preview,
             hide_empty_static: self.general.hide_empty_static,
@@ -2051,6 +2086,28 @@ name = "Path"
     }
 
     #[test]
+    fn resolve_workspace_scratchpad() {
+        let (resolved, warnings) = resolve_binding("scratchpad = \"git\"\nname = \"Merge\"");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(resolved.scratchpads[&'d'], "git");
+        assert_eq!(resolved.workspace_names[&'d'], "Merge");
+
+        let (resolved, warnings) =
+            resolve_binding("scratchpad = \"git\"\ntemplate = \"dev\"\nprograms = [\"kitty\"]");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(resolved.template_for('d').is_none());
+        assert!(resolved.workspace_programs.is_empty());
+
+        let (resolved, warnings) = resolve_binding("scratchpad = \"git\"\nstatic = \"main\"");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(resolved.scratchpads.is_empty());
+
+        let (resolved, warnings) = resolve_binding("scratchpad = \"\"");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(resolved.scratchpads.is_empty());
+    }
+
+    #[test]
     fn resolve_workspace_template_empty_warns() {
         let (resolved, warnings) = resolve_binding("template = \"\"");
         assert_eq!(warnings, ["[workspace.d]: 'template' is empty, ignoring"]);
@@ -2996,6 +3053,9 @@ programs = ["firefox"]
 [workspace.q]
 static = "main"
 name = "Main"
+
+[workspace.t]
+scratchpad = "terminal"
 
 [workspace.d]
 template = "dev"
@@ -3953,6 +4013,7 @@ type = "text"
             workspace_names: HashMap::new(),
             workspace_templates: HashMap::new(),
             static_workspaces: HashMap::new(),
+            scratchpads: HashMap::new(),
             auto_delete_empty: true,
             hover_preview: true,
             hide_empty_static: false,

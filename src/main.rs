@@ -249,6 +249,12 @@ fn run_rename(
         report(&d.to_string());
     }
     if let backend::WorkspaceSelector::Key(ch) = target {
+        if let Some(pad) = cfg.scratchpads.get(&ch) {
+            report(&format!(
+                "error: key '{ch}' toggles scratchpad '{pad}', which has no title"
+            ));
+            return 1;
+        }
         if let Some(pinned) = cfg.static_workspaces.get(&ch) {
             report(&format!(
                 "error: key '{ch}' is pinned to static workspace '{pinned}'; \
@@ -297,6 +303,27 @@ fn run_cwd(path: Option<&Path>, key: Option<char>) -> i32 {
     }
 }
 
+/// Act directly on the scratchpad `pad`, which key `ch` is mapped to.
+fn act_on_scratchpad(
+    mode: ui::Mode,
+    ch: char,
+    pad: &str,
+    create: &CreateArgs,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !create.is_set(),
+        "--template, --var and --title create dynamic workspaces, \
+         and key '{ch}' toggles scratchpad '{pad}'"
+    );
+    match mode {
+        ui::Mode::Normal => backend::current().toggle_scratchpad(pad),
+        ui::Mode::MoveWindow => backend::current().move_window_to_scratchpad(pad, None),
+        ui::Mode::Delete => {
+            anyhow::bail!("key '{ch}' toggles scratchpad '{pad}', which cannot be deleted")
+        }
+    }
+}
+
 fn handle_direct_action(
     app: &gtk4::Application,
     cmdline: &ApplicationCommandLine,
@@ -310,6 +337,10 @@ fn handle_direct_action(
         report(cmdline, &d.to_string());
     }
     let create = &options.create;
+
+    if let Some(pad) = cfg.scratchpads.get(&ch) {
+        return act_on_scratchpad(mode, ch, pad, create);
+    }
 
     // Statically mapped key: act on the pinned workspace directly.
     if let Some(target) = cfg.static_workspaces.get(&ch) {

@@ -21,8 +21,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{
-    Backend, CleanupConfig, Create, OverlayEvent, PendingDelete, Switched, Window, Workspace,
-    WorkspaceSelector,
+    Backend, CleanupConfig, Create, OverlayEvent, PendingDelete, Scratchpad, Switched, Window,
+    Workspace, WorkspaceSelector,
 };
 use crate::config::{
     build_hook_env, parse_dynamic_name, workspace_name, workspace_name_with_title,
@@ -186,6 +186,10 @@ struct NativeWindow {
     pinned: bool,
     /// From 0; negative for a floating window or outside a scrolling layout.
     column: i32,
+    /// The scratchpad holding it; empty for a window on a workspace.
+    scratchpad: String,
+    visible: bool,
+    urgent: bool,
 }
 
 /// Puts the columns of a new workspace's programs in command order, which
@@ -535,6 +539,41 @@ impl Client {
             "destination": output,
             "workspace": name,
         }))
+    }
+
+    fn scratchpad_names(&self) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Active {
+            value: Option<Vec<Definition>>,
+        }
+        #[derive(Deserialize)]
+        struct Definition {
+            name: String,
+        }
+        let active: Active = self.request(&json!({"cmd":"config-get", "args":["scratchpad"]}))?;
+        let names: Vec<String> = active
+            .value
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pad| pad.name)
+            .collect();
+        // Umbriel has this one until the config names any.
+        Ok(if names.is_empty() {
+            vec!["default".to_owned()]
+        } else {
+            names
+        })
+    }
+
+    fn scratchpad_action(&self, action: &str, name: &str) -> anyhow::Result<()> {
+        // Umbriel accepts an unknown name and does nothing.
+        let names = self.scratchpad_names()?;
+        ensure!(
+            names.iter().any(|known| known == name),
+            "Umbriel has no scratchpad '{name}' (known: {})",
+            names.join(", ")
+        );
+        self.act(&json!({"cmd":"action", "action":action, "scratchpad":name}))
     }
 
     fn focused_window(&self, expected: Option<u64>) -> anyhow::Result<NativeWindow> {
@@ -1262,6 +1301,29 @@ impl Backend for Client {
         Ok(created)
     }
 
+    fn list_scratchpads(&self) -> anyhow::Result<Vec<Scratchpad>> {
+        let windows: Vec<NativeWindow> = self.request(&json!({"cmd":"windows"}))?;
+        let pads = self.scratchpad_names()?.into_iter().map(|name| {
+            let held = || windows.iter().filter(|w| w.scratchpad == name);
+            Scratchpad {
+                window_count: held().count(),
+                is_visible: held().any(|w| w.visible),
+                is_urgent: held().any(|w| w.urgent),
+                name,
+            }
+        });
+        Ok(pads.collect())
+    }
+
+    fn toggle_scratchpad(&self, name: &str) -> anyhow::Result<()> {
+        self.scratchpad_action("scratchpad-toggle", name)
+    }
+
+    fn move_window_to_scratchpad(&self, name: &str, window: Option<u64>) -> anyhow::Result<()> {
+        self.focused_window(window)?;
+        self.scratchpad_action("window-move-to-scratchpad", name)
+    }
+
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
         let name = workspace_name(prefix, ch);
         let ws = find_named(&self.workspaces()?, &name)?
@@ -1407,6 +1469,9 @@ mod tests {
                 "workspace": self.id,
                 "pinned": false,
                 "column": self.windows.iter().position(|w| w == id),
+                "scratchpad": "",
+                "visible": true,
+                "urgent": false,
             })
         }
     }
@@ -1432,6 +1497,8 @@ mod tests {
         rules: Vec<(String, String)>,
         next: u32,
         spawned: Vec<String>,
+        /// The configured scratchpads: whether each is shown, and its windows.
+        scratchpads: BTreeMap<String, (bool, Vec<String>)>,
         /// Windows that ignore a request to close.
         stubborn: BTreeSet<String>,
         /// Which run of the compositor this is.
@@ -1453,6 +1520,7 @@ mod tests {
                 rules: Vec::new(),
                 next: 0,
                 spawned: Vec::new(),
+                scratchpads: BTreeMap::new(),
                 stubborn: BTreeSet::new(),
                 session: "run-1".into(),
             };
@@ -1576,6 +1644,24 @@ mod tests {
                 .workspaces
                 .iter()
                 .flat_map(|ws| ws.windows.iter().map(|id| ws.window_json(id)))
+                .chain(
+                    self.scratchpads
+                        .iter()
+                        .flat_map(|(name, (shown, windows))| {
+                            windows.iter().map(move |id| {
+                                json!({
+                                    "id": id,
+                                    "app_id": "",
+                                    "workspace": "",
+                                    "pinned": false,
+                                    "column": -1,
+                                    "scratchpad": name,
+                                    "visible": shown,
+                                    "urgent": false,
+                                })
+                            })
+                        }),
+                )
                 .collect();
             json!(list)
         }
@@ -1704,6 +1790,19 @@ mod tests {
                         ws.windows.retain(|id| id != window);
                     }
                 }
+                "scratchpad-toggle" => {
+                    let name = request["scratchpad"].as_str().unwrap();
+                    if let Some((shown, _)) = self.scratchpads.get_mut(name) {
+                        *shown = !*shown;
+                    }
+                }
+                "window-move-to-scratchpad" => {
+                    let id = self.focused().id.clone();
+                    let ws = self.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+                    let window = ws.windows.remove(0);
+                    let name = request["scratchpad"].as_str().unwrap();
+                    self.scratchpads.get_mut(name).unwrap().1.push(window);
+                }
                 "window-focus" => {
                     let window = request["window"].as_str().unwrap().to_owned();
                     let ws = self
@@ -1769,6 +1868,10 @@ mod tests {
                     Ok(ws.window_json(window))
                 }
                 "action" => world.action(request),
+                "config-get" if request["args"] == json!(["scratchpad"]) => {
+                    let names = world.scratchpads.keys().map(|name| json!({"name": name}));
+                    Ok(json!({"override": false, "value": names.collect::<Vec<_>>()}))
+                }
                 "config-get" => {
                     assert_eq!(request["args"], json!(["workspace"]));
                     let value: Vec<Value> = world
@@ -1928,6 +2031,39 @@ mod tests {
         });
         assert_eq!(columns, ["kitty", "editor"]);
         assert_eq!(fake.world().focused().id, "OUT-2:2");
+    }
+
+    #[test]
+    fn scratchpads_are_listed_toggled_and_filled() {
+        let (client, fake, _) = session("scratchpad");
+        let names = |client: &Client| {
+            let pads = client.list_scratchpads().unwrap();
+            pads.into_iter().map(|pad| pad.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&client), ["default"]);
+
+        for name in ["git", "notes"] {
+            fake.world()
+                .scratchpads
+                .insert(name.into(), Default::default());
+        }
+        assert_eq!(names(&client), ["git", "notes"]);
+        switch(&client, "dyn-a", &[]).unwrap();
+        fake.world().open_window("dyn-a");
+        client.move_window_to_scratchpad("git", None).unwrap();
+        client.toggle_scratchpad("git").unwrap();
+        let pads = client.list_scratchpads().unwrap();
+        assert!(pads[0].is_visible);
+        assert_eq!(pads[0].window_count, 1);
+        assert_eq!(pads[1].window_count, 0);
+        // Its windows are on no workspace.
+        assert!(client.list_windows().unwrap().is_empty());
+
+        let error = client.toggle_scratchpad("nope").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("known: git, notes"),
+            "{error:#}"
+        );
     }
 
     #[test]

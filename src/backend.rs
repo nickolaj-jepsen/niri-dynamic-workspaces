@@ -84,6 +84,16 @@ impl From<niri_ipc::Window> for Window {
     }
 }
 
+/// A named group of windows the compositor shows over any workspace, and
+/// hides again, together.
+#[derive(Clone, Debug)]
+pub struct Scratchpad {
+    pub name: String,
+    pub window_count: usize,
+    pub is_visible: bool,
+    pub is_urgent: bool,
+}
+
 /// The dynamic workspace [`Backend::switch_workspace`] focuses or creates.
 #[derive(Clone, Copy, Debug)]
 pub struct Create<'a> {
@@ -165,6 +175,12 @@ pub trait Backend: Sync {
         window: Option<u64>,
         follow: bool,
     ) -> anyhow::Result<bool>;
+    /// The compositor's scratchpads; none where it has no such thing.
+    fn list_scratchpads(&self) -> anyhow::Result<Vec<Scratchpad>>;
+    /// Show the scratchpad on the current output, or hide it when it is there.
+    fn toggle_scratchpad(&self, name: &str) -> anyhow::Result<()>;
+    /// Move `window` (`None`: the focused one) into the scratchpad.
+    fn move_window_to_scratchpad(&self, name: &str, window: Option<u64>) -> anyhow::Result<()>;
     /// Ask every window on the workspace for `ch` to close.
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete>;
     /// Wait for the pending workspace's windows to close, then remove it.
@@ -351,6 +367,18 @@ impl Backend for Niri {
             }
         }
         Ok(created)
+    }
+
+    fn list_scratchpads(&self) -> anyhow::Result<Vec<Scratchpad>> {
+        Ok(Vec::new())
+    }
+
+    fn toggle_scratchpad(&self, name: &str) -> anyhow::Result<()> {
+        bail!("cannot toggle scratchpad '{name}': niri has no scratchpads")
+    }
+
+    fn move_window_to_scratchpad(&self, name: &str, _window: Option<u64>) -> anyhow::Result<()> {
+        bail!("cannot move a window to scratchpad '{name}': niri has no scratchpads")
     }
 
     fn begin_delete(&self, prefix: &str, ch: char) -> anyhow::Result<PendingDelete> {
