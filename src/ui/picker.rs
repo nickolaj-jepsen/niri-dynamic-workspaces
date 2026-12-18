@@ -48,10 +48,8 @@ impl From<&Template> for TemplateOption {
 }
 
 fn build_template_options(config: &ResolvedConfig) -> Vec<TemplateOption> {
-    let mut options = Vec::with_capacity(config.templates.len() + 1);
-
     // "Empty" option always gets key '1' (reserved during config resolution)
-    options.push(TemplateOption {
+    let empty = TemplateOption {
         key: Some('1'),
         name: "Empty".to_string(),
         template_name: None,
@@ -59,9 +57,10 @@ fn build_template_options(config: &ResolvedConfig) -> Vec<TemplateOption> {
         variables: Vec::new(),
         title: None,
         cwd: None,
-    });
-    options.extend(config.templates.iter().map(TemplateOption::from));
-    options
+    };
+    std::iter::once(empty)
+        .chain(config.picker_templates().map(TemplateOption::from))
+        .collect()
 }
 
 fn build_template_option_widget(

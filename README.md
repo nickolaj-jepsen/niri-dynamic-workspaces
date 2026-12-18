@@ -131,7 +131,8 @@ name = "Browser"                       # optional display name shown on the key
 programs = ["firefox", "slack"]        # programs launched on create (replaces defaults)
 # template = "dev"                     # or create it from a template, skipping
 #                                      # the picker (see Templates); replaces programs
-# Configured workspaces that don't exist yet appear as muted keys.
+# Configured workspaces that don't exist yet appear as muted keys, one bound to
+# a template under the template's title (its name while the title has variables).
 
 [workspace.b]
 programs = ["kitty --title myterm"]    # arguments split with shell quoting rules
@@ -231,7 +232,7 @@ template = "browser"             # key w always creates from browser
 - The picker lists templates, and the input form lists variables, in the order they are declared; auto-assigned keys follow the same order. Home Manager writes the file in alphabetical order, so set `key` and `title` explicitly there
 - The picker always includes an "Empty" option that uses `default_programs`
 - Workspaces with per-key `[workspace.KEY].programs` skip the picker and create directly
-- `[workspace.KEY].template = "NAME"` binds a template to a key, which then skips the picker: a template without variables creates at once, and one with variables opens its form, where Escape returns to the keyboard. The template replaces the key's `programs` (with a warning); an unknown template is ignored with a warning
+- `[workspace.KEY].template = "NAME"` binds a template to a key, which then skips the picker: a template without variables creates at once, and one with variables opens its form, where Escape returns to the keyboard. The template replaces the key's `programs` (with a warning); an unknown template is ignored with a warning. The picker leaves the template out, since its key creates it; `switch KEY --template NAME` still takes it for any key
 - Templates can define **variables** with `{{name}}` placeholders in program strings
 - Placeholders are filled in after a program is split into arguments, so a value never breaks out of its argument: `"code {{path}}"` and `"kitty --title 'ws: {{path}}'"` both work with paths containing spaces
 - `{{name|basename}}` inserts only the last component of a path (`/home/user/dev/myproject` → `myproject`). `basename` is the only filter; an unknown one produces a config warning

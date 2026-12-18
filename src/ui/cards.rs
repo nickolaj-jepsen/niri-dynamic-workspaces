@@ -149,6 +149,7 @@ fn build_dyn_workspace_infos(
         .workspace_names
         .keys()
         .chain(config.workspace_programs.keys())
+        .chain(config.workspace_templates.keys())
         .copied()
         .collect();
 
@@ -157,7 +158,7 @@ fn build_dyn_workspace_infos(
             continue;
         }
         let mut info = DynWorkspaceInfo::uncreated(ch);
-        info.name = config.workspace_names.get(&ch).cloned();
+        info.name = config.uncreated_name(ch).map(str::to_owned);
         infos.push(info);
     }
 
@@ -699,6 +700,19 @@ pub(super) mod tests {
         }
     }
 
+    /// A template without a hotkey, title or variables.
+    pub(in crate::ui) fn test_template(name: &str) -> crate::config::Template {
+        crate::config::Template {
+            name: name.to_string(),
+            programs: vec!["kitty".to_string()],
+            key: None,
+            variables: Vec::new(),
+            on_create: Vec::new(),
+            title: None,
+            cwd: None,
+        }
+    }
+
     #[test]
     fn build_dyn_workspace_infos_basic() {
         let workspaces = vec![
@@ -791,6 +805,24 @@ pub(super) mod tests {
         assert!(infos[1].is_uncreated);
         assert_eq!(infos[1].char_id, 'b');
         assert_eq!(infos[1].name.as_deref(), Some("Browser"));
+    }
+
+    #[test]
+    fn build_dyn_workspace_infos_uncreated_template_key() {
+        let mut config = default_test_config();
+        config.templates = vec![test_template("notes")];
+        config.workspace_templates.insert('n', "notes".to_string());
+
+        let infos = build_dyn_workspace_infos(&[], &[], &config);
+        assert_eq!(infos.len(), 1);
+        assert!(infos[0].is_uncreated);
+        assert_eq!(infos[0].name.as_deref(), Some("notes"));
+
+        // Once it exists, the key shows the live workspace only.
+        let live = [test_workspace(10, Some("dyn-n Title"), true)];
+        let infos = build_dyn_workspace_infos(&live, &[], &config);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name.as_deref(), Some("Title"));
     }
 
     #[test]
